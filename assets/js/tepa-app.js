@@ -3094,7 +3094,7 @@
       var headlineTitle = stageMode === 'quiz_qr'
         ? esc((activeQuiz && activeQuiz.title && activeQuiz.title !== 'Quiz' ? activeQuiz.title : 'Welcome Quiz') + ': Scan to Join & Win!')
         : (stageMode === 'vote_qr'
-          ? esc(isSimplePoll ? ((activePoll && activePoll.title) || 'Live Voting') : 'Best of the Best')
+          ? esc(isSimplePoll ? ((activePoll && activePoll.title) || 'Live Voting') : 'Public Vote')
           : (stageMode === 'winner_reveal'
             ? esc(isSimplePoll ? (effHeadline || (activePoll && activePoll.title) || 'Poll Results') : ((settings.event_title || 'TEPA Performance Award 2026') + ' · Public Vote'))
             : esc(effHeadline || 'Which finalist project deserves the Best of the Best?')));
@@ -3216,10 +3216,10 @@
         var voteEventTxt = settings.event_title || 'TEPA Performance Award 2026';
         var voteTitleTxt = isSimplePoll
           ? ((activePoll && activePoll.title) || 'Live Voting')
-          : 'Best of the Best';
+          : 'Public Vote';
         var voteSubTxt = isSimplePoll
           ? ((activePoll && activePoll.voting_headline) || 'Scan the QR code and cast your live vote.')
-          : 'Scan the QR code and choose the project that deserves the Best of the Best.';
+          : 'Scan the QR code and choose the project that deserves the Public Vote.';
 
         workspaceHtml =
           '<div class="tepa-quiz-stage is-vote-qr">' +
