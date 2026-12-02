@@ -64,6 +64,46 @@
     return String(n).padStart(2, '0');
   }
 
+  function computeServerOffsetMs(serverNowIso) {
+    if (!serverNowIso) return 0;
+    var parsed = Date.parse(String(serverNowIso));
+    return Number.isFinite(parsed) ? (parsed - Date.now()) : 0;
+  }
+
+  function formatCountdownMs(ms) {
+    var totalSec = Math.max(0, Math.ceil(Number(ms || 0) / 1000));
+    var hrs = Math.floor(totalSec / 3600);
+    var mins = Math.floor((totalSec % 3600) / 60);
+    var secs = totalSec % 60;
+    if (hrs > 0) {
+      return pad2(hrs) + ':' + pad2(mins) + ':' + pad2(secs);
+    }
+    return pad2(mins) + ':' + pad2(secs);
+  }
+
+  function getVotingTimerState(settings, serverOffsetMs) {
+    var votingOpen = settings && settings.voting_open !== undefined ? Boolean(settings.voting_open) : true;
+    var endsAt = settings && settings.voting_ends_at ? String(settings.voting_ends_at) : '';
+    var endMs = endsAt ? Date.parse(endsAt) : NaN;
+    var hasTimer = Number.isFinite(endMs);
+    var remainingMs = hasTimer ? Math.max(0, endMs - (Date.now() + (Number(serverOffsetMs) || 0))) : null;
+    var expired = hasTimer && remainingMs <= 0;
+    var effectivelyOpen = votingOpen && !expired;
+    var urgency = !hasTimer
+      ? 'none'
+      : (expired ? 'ended' : (remainingMs <= 30000 ? 'danger' : (remainingMs <= 60000 ? 'warn' : 'normal')));
+    var formatted = hasTimer ? formatCountdownMs(remainingMs) : '';
+    return {
+      hasTimer: hasTimer,
+      remainingMs: remainingMs,
+      expired: expired,
+      votingOpen: votingOpen,
+      effectivelyOpen: effectivelyOpen,
+      urgency: urgency,
+      formatted: formatted
+    };
+  }
+
   function formatTime(iso) {
     try {
       var d = new Date(iso);
@@ -1397,10 +1437,15 @@
       step: 'loading', // 'loading' | 'cover' | 'select' | 'receipt'
       lastStep: null,
       activePoll: null,
+      activePollId: null,
+      voteEpoch: 1,
       projects: [],
       votingSubtitle: 'You have 15 finalist projects<br>Choose one for Best of the Best',
       selectedProjectId: null,
       votingOpen: true,
+      votingEndsAt: null,
+      votingTimerSeconds: null,
+      serverOffsetMs: 0,
       loading: true,
       confirmOpen: false,
       submitting: false,
@@ -1414,6 +1459,7 @@
       error: '',
       receipt: null
     };
+    var ctaTipTimer = 0;
 
     function ensureShell() {
       if (root.querySelector('#tepa-vote-shell')) return;
@@ -1440,6 +1486,121 @@
       return esc(str);
     }
 
+    function timerInfo() {
+      return getVotingTimerState(
+        { voting_open: state.votingOpen, voting_ends_at: state.votingEndsAt },
+        state.serverOffsetMs
+      );
+    }
+
+    function syncVoteTimerInPlace() {
+      var info = timerInfo();
+      var shell = root.querySelector('#tepa-vote-shell');
+      if (!shell) return;
+
+      var closedTip = info.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
+      var tipWrap = shell.querySelector('#tepa-vote-cta-tip-wrap');
+      if (tipWrap) {
+        tipWrap.classList.toggle('is-disabled', !info.effectivelyOpen);
+        if (!info.effectivelyOpen) {
+          tipWrap.setAttribute('data-tooltip', closedTip);
+          tipWrap.setAttribute('title', closedTip);
+          tipWrap.setAttribute('tabindex', '0');
+        } else {
+          tipWrap.removeAttribute('data-tooltip');
+          tipWrap.removeAttribute('title');
+          tipWrap.removeAttribute('tabindex');
+          tipWrap.classList.remove('is-tip-open');
+        }
+      }
+
+      var coverCta = shell.querySelector('#tepa-vote-cover-cta');
+      if (coverCta) {
+        coverCta.disabled = !info.effectivelyOpen;
+      }
+
+      var sheetTimerEl = shell.querySelector('#tepa-vote-sheet-timer');
+      if (sheetTimerEl) {
+        sheetTimerEl.hidden = !info.hasTimer;
+        sheetTimerEl.className = 'tepa-vote-timer-badge' + (info.hasTimer ? (' is-' + info.urgency) : '');
+        if (info.hasTimer) {
+          sheetTimerEl.textContent = info.expired ? 'Time Ended' : ('⏱ ' + info.formatted);
+        }
+      }
+
+      var submitBtn = shell.querySelector('#tepa-vote-submit-btn');
+      if (submitBtn) {
+        submitBtn.disabled = !(state.selectedProjectId && info.effectivelyOpen);
+        submitBtn.textContent = info.effectivelyOpen
+          ? 'Submit Vote'
+          : (info.expired ? 'Voting Time Ended' : 'Voting Closed');
+      }
+
+      if (!info.effectivelyOpen && state.confirmOpen) {
+        state.confirmOpen = false;
+        syncModalInPlace();
+        state.error = info.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
+      } else if (!info.effectivelyOpen && state.step === 'select' && !state.error) {
+        state.error = info.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
+      }
+
+      var sheetErr = shell.querySelector('#tepa-vote-sheet-error');
+      if (sheetErr) {
+        sheetErr.textContent = state.error || '';
+        sheetErr.hidden = !state.error;
+      }
+    }
+
+    var voteGateRefreshInFlight = false;
+    async function refreshVoteGate() {
+      if (voteGateRefreshInFlight || state.loading) return;
+      voteGateRefreshInFlight = true;
+      try {
+        var dash = await Store.getDashboardState();
+        var s = (dash && dash.settings) || {};
+        var nextPoll = (dash && dash.active_poll) || null;
+        var nextPollId = (nextPoll && nextPoll.id) || s.active_poll_id || null;
+        var nextEpoch = Number(s.vote_epoch || 1);
+        var roundChanged = (nextPollId !== state.activePollId) || (nextEpoch !== state.voteEpoch);
+
+        state.votingOpen = s.voting_open !== undefined ? Boolean(s.voting_open) : true;
+        state.votingEndsAt = s.voting_ends_at || null;
+        state.votingTimerSeconds = s.voting_timer_seconds || null;
+        state.serverOffsetMs = computeServerOffsetMs(dash && dash.server_now);
+
+        if (roundChanged) {
+          state.activePoll = nextPoll;
+          state.activePollId = nextPollId;
+          state.voteEpoch = nextEpoch;
+          state.projects = (dash && dash.projects_with_votes) || [];
+          state.selectedProjectId = null;
+          state.confirmOpen = false;
+          state.error = '';
+          var subRaw = (state.activePoll && state.activePoll.voting_subtitle) || s.voting_subtitle;
+          state.votingSubtitle = formatCoverSubtitle(subRaw, state.projects.length, isSimpleMode());
+
+          var nextCached = Store.getCachedVoteReceipt(nextEpoch, nextPollId);
+          if (nextCached && nextCached.project_id) {
+            state.receipt = nextCached;
+            state.step = 'receipt';
+          } else {
+            state.receipt = null;
+            state.step = (state.step === 'receipt' || state.step === 'select') && timerInfo().effectivelyOpen ? 'select' : 'cover';
+          }
+          render('next');
+          return;
+        }
+
+        if (timerInfo().effectivelyOpen && (state.error === 'Voting time has ended.' || state.error === 'Voting is currently closed.')) {
+          state.error = '';
+        }
+        syncVoteTimerInPlace();
+      } catch (e) {
+      } finally {
+        voteGateRefreshInFlight = false;
+      }
+    }
+
     async function load() {
       state.loading = true;
       state.step = 'loading';
@@ -1450,6 +1611,9 @@
         state.projects = (dash && dash.projects_with_votes) || [];
         var settings = (dash && dash.settings) || {};
         state.votingOpen = settings.voting_open !== undefined ? Boolean(settings.voting_open) : true;
+        state.votingEndsAt = settings.voting_ends_at || null;
+        state.votingTimerSeconds = settings.voting_timer_seconds || null;
+        state.serverOffsetMs = computeServerOffsetMs(dash && dash.server_now);
         state.guardMode = settings.vote_guard_mode || 'off';
         state.turnstileSiteKey = String(settings.turnstile_site_key || '').trim();
         state.guardActive = Store.getMode() === 'supabase' && state.guardMode !== 'off' && Boolean(state.turnstileSiteKey);
@@ -1461,6 +1625,8 @@
         state.votingSubtitle = formatCoverSubtitle(subRaw, state.projects.length, isSimpleMode());
         var voteEpoch = Number(settings.vote_epoch || 1);
         var activePollId = (state.activePoll && state.activePoll.id) || settings.active_poll_id || null;
+        state.voteEpoch = voteEpoch;
+        state.activePollId = activePollId;
         var cached = Store.getCachedVoteReceipt(voteEpoch, activePollId);
         if (cached && cached.project_id) {
           state.receipt = cached;
@@ -1508,7 +1674,7 @@
       });
       var submitBtn = shell.querySelector('#tepa-vote-submit-btn');
       if (submitBtn) {
-        submitBtn.disabled = !(state.selectedProjectId && state.votingOpen);
+        submitBtn.disabled = !(state.selectedProjectId && timerInfo().effectivelyOpen);
       }
     }
 
@@ -1645,6 +1811,8 @@
       var isSimple = isSimpleMode();
 
       if (state.step === 'cover') {
+        var coverTimer = timerInfo();
+        var closedTip = coverTimer.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
         swapShellHtml(shell,
           '<div class="tepa-vote-ambient-glow" style="background-image:url(\'' + esc(assetUrl('lightbulb-hero.jpg')) + '\');"></div>' +
           '<div class="tepa-vote-hero ' + (directionHint ? animCls : '') + '">' +
@@ -1655,15 +1823,15 @@
           '  <img class="tepa-lightup-logo" src="' + esc(assetUrl('light-up-logo.png')) + '" alt="LIGHT UP">' +
           '  <h1 class="tepa-cover-title tepa-rainbow-text">Voting System</h1>' +
           '  <p class="tepa-cover-subtitle">' + state.votingSubtitle + '</p>' +
-          (state.votingOpen
-            ? ''
-            : '<p style="margin:8px 0 0;padding:7px 14px;border-radius:10px;background:rgba(231,36,40,0.2);border:1px solid #E72428;font-size:12.5px;">Voting is currently closed.</p>') +
           '  <div class="tepa-cover-cta-wrap">' +
-          '    <button type="button" class="tepa-btn-rainbow-outline" data-action="open-list" ' + (state.votingOpen ? '' : 'disabled') + '>Click to Select</button>' +
+          '    <span id="tepa-vote-cta-tip-wrap" class="tepa-cta-tooltip-wrap' + (coverTimer.effectivelyOpen ? '' : ' is-disabled') + '"' + (coverTimer.effectivelyOpen ? '' : ' data-tooltip="' + esc(closedTip) + '" title="' + esc(closedTip) + '" tabindex="0"') + '>' +
+          '      <button type="button" id="tepa-vote-cover-cta" class="tepa-btn-rainbow-outline" data-action="open-list" ' + (coverTimer.effectivelyOpen ? '' : 'disabled') + '>Click to Select</button>' +
+          '    </span>' +
           '  </div>' +
           '</div>' +
           renderFooter(), stepChanged);
       } else if (state.step === 'select') {
+        var selectTimer = timerInfo();
         var listHtml = state.projects.map(function (p, idx) {
           var isSel = state.selectedProjectId === p.id;
           var catHtml = (!isSimple && p.category_name)
@@ -1704,13 +1872,14 @@
           '<main class="tepa-sheet-body tepa-anim-sheet">' +
           '  <div class="tepa-sheet-toolbar">' +
           '    <span class="tepa-cat-pill">' + (isSimple ? 'Options' : 'Categories') + '</span>' +
+          '    <span id="tepa-vote-sheet-timer" class="tepa-vote-timer-badge' + (selectTimer.hasTimer ? (' is-' + selectTimer.urgency) : '') + '"' + (selectTimer.hasTimer ? '' : ' hidden') + '>' + (selectTimer.hasTimer ? (selectTimer.expired ? 'Time Ended' : ('⏱ ' + esc(selectTimer.formatted))) : '') + '</span>' +
           '  </div>' +
           '  <div class="tepa-project-list" data-count-tier="' + countTier + '" role="radiogroup" aria-label="Voting Options">' +
           listHtml +
           '  </div>' +
           '  <div class="tepa-sheet-sticky-footer">' +
-          (state.error ? '<p style="color:#E72428;font-size:12.5px;margin:0 0 4px;">' + esc(state.error) + '</p>' : '') +
-          '    <button type="button" id="tepa-vote-submit-btn" class="tepa-btn-cta is-pill" data-action="open-confirm" ' + (state.selectedProjectId && state.votingOpen ? '' : 'disabled') + '>Submit Vote</button>' +
+          '    <p id="tepa-vote-sheet-error" class="tepa-vote-sheet-error"' + (state.error ? '' : ' hidden') + '>' + esc(state.error || '') + '</p>' +
+          '    <button type="button" id="tepa-vote-submit-btn" class="tepa-btn-cta is-pill" data-action="open-confirm" ' + (state.selectedProjectId && selectTimer.effectivelyOpen ? '' : 'disabled') + '>' + (selectTimer.effectivelyOpen ? 'Submit Vote' : (selectTimer.expired ? 'Voting Time Ended' : 'Voting Closed')) + '</button>' +
           '  </div>' +
           '</main>', stepChanged, syncModalInPlace);
       } else if (state.step === 'receipt' && state.receipt) {
@@ -1747,11 +1916,35 @@
 
     root.addEventListener('click', async function (ev) {
       if (!ev.target || !ev.target.closest) return;
+      var tipWrapClick = ev.target.closest('#tepa-vote-cta-tip-wrap.is-disabled');
+      if (tipWrapClick) {
+        var nextOpen = !tipWrapClick.classList.contains('is-tip-open');
+        tipWrapClick.classList.toggle('is-tip-open', nextOpen);
+        if (ctaTipTimer) { clearTimeout(ctaTipTimer); ctaTipTimer = 0; }
+        if (nextOpen) {
+          ctaTipTimer = setTimeout(function () {
+            ctaTipTimer = 0;
+            tipWrapClick.classList.remove('is-tip-open');
+          }, 2800);
+        }
+        return;
+      }
+      var openTipWrap = root.querySelector('#tepa-vote-cta-tip-wrap.is-tip-open');
+      if (openTipWrap) {
+        openTipWrap.classList.remove('is-tip-open');
+        if (ctaTipTimer) { clearTimeout(ctaTipTimer); ctaTipTimer = 0; }
+      }
       var btn = ev.target.closest('[data-action]');
       if (!btn) return;
       var action = btn.getAttribute('data-action');
 
       if (action === 'open-list') {
+        var curTimer = timerInfo();
+        if (!curTimer.effectivelyOpen) {
+          state.error = curTimer.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
+          syncVoteTimerInPlace();
+          return;
+        }
         state.step = 'select';
         state.error = '';
         render('next');
@@ -1765,6 +1958,12 @@
         state.error = '';
         syncSelectionInPlace();
       } else if (action === 'open-confirm') {
+        var confTimer = timerInfo();
+        if (!confTimer.effectivelyOpen) {
+          state.error = confTimer.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
+          syncVoteTimerInPlace();
+          return;
+        }
         if (state.selectedProjectId) {
           state.modalError = '';
           state.verifying = false;
@@ -1776,6 +1975,14 @@
         syncModalInPlace();
       } else if (action === 'confirm-vote') {
         if (state.submitting || state.verifying) return;
+        var submitTimer = timerInfo();
+        if (!submitTimer.effectivelyOpen) {
+          state.confirmOpen = false;
+          state.error = submitTimer.expired ? 'Voting time has ended.' : 'Voting is currently closed.';
+          syncModalInPlace();
+          syncVoteTimerInPlace();
+          return;
+        }
         state.modalError = '';
         var captchaToken = null;
         if (state.guardActive) {
@@ -1824,6 +2031,15 @@
               syncModalInPlace();
               return;
             }
+            if (res && res.code === 'voting_expired') {
+              state.votingEndsAt = new Date(Date.now() + state.serverOffsetMs - 1000).toISOString();
+              state.error = (res && res.error) || 'Voting time has ended.';
+              state.confirmOpen = false;
+              state.submitting = false;
+              syncModalInPlace();
+              syncVoteTimerInPlace();
+              return;
+            }
             state.error = (res && res.error) || 'Could not submit your vote.';
             state.confirmOpen = false;
             state.submitting = false;
@@ -1855,6 +2071,16 @@
         state.error = '';
         await load();
       }
+    });
+
+    var voteUnsubscribe = Store.subscribeRealtime(refreshVoteGate);
+    var voteTimerInterval = setInterval(syncVoteTimerInPlace, 500);
+    var voteSyncInterval = setInterval(refreshVoteGate, 20000);
+    global.addEventListener('beforeunload', function () {
+      if (ctaTipTimer) clearTimeout(ctaTipTimer);
+      if (voteUnsubscribe) voteUnsubscribe();
+      if (voteTimerInterval) clearInterval(voteTimerInterval);
+      if (voteSyncInterval) clearInterval(voteSyncInterval);
     });
 
     load();
@@ -1893,6 +2119,7 @@
       hideResults: false,
       sortMode: 'votes', // 'votes' | 'slot'
       showQrSidebar: true,
+      serverOffsetMs: 0,
       loading: true,
       lastRenderKey: null
     };
@@ -2431,6 +2658,7 @@
         }
         prevServerStage = nextServerStage;
         prevQuizReveal = nextQuizReveal;
+        state.serverOffsetMs = computeServerOffsetMs(nextDash && nextDash.server_now);
         state.dash = nextDash;
       } catch (e) {
       } finally {
@@ -2450,6 +2678,23 @@
       return (state.dash && state.dash.settings && state.dash.settings.stage_mode) || 'live_voting';
     }
 
+    function isStageSceneEnabled(mode, settings, cfgAvail) {
+      var s = settings || {};
+      var c = cfgAvail || {};
+      var masterOn = s.live_page_enabled != null ? s.live_page_enabled !== false : c.live !== false;
+      if (!masterOn) return false;
+      var map = {
+        quiz_qr: { wp: 'live_quiz_qr', sb: 'live_quiz_qr_enabled' },
+        vote_qr: { wp: 'live_vote_qr', sb: 'live_vote_qr_enabled' },
+        live_voting: { wp: 'live_voting', sb: 'live_voting_enabled' },
+        winner_reveal: { wp: 'live_winner', sb: 'live_winner_enabled' }
+      };
+      var entry = map[mode];
+      if (!entry) return true;
+      if (s[entry.sb] != null) return s[entry.sb] !== false;
+      return c[entry.wp] !== false;
+    }
+
     function getHDensity(n) {
       return n <= 4 ? 'xl' : (n <= 7 ? 'lg' : (n <= 11 ? 'md' : 'sm'));
     }
@@ -2462,15 +2707,17 @@
       return (p && p.category_name) ? (pad2(p.slot_number) + ' · ' + p.category_name) : '';
     }
 
-    function applyLeaderState(leaderId, active) {
+    function applyLeaderState(leaderIds, active) {
       var stageCard = root.querySelector('.tepa-vote-stage');
       if (!stageCard) return;
-      var isActive = Boolean(active) && leaderId !== null && leaderId !== undefined;
+      var ids = Array.isArray(leaderIds)
+        ? leaderIds.filter(function (id) { return id !== null && id !== undefined; }).map(String)
+        : (leaderIds !== null && leaderIds !== undefined ? [String(leaderIds)] : []);
+      var isActive = Boolean(active) && ids.length > 0;
       stageCard.classList.toggle('has-leader', isActive);
-      var idStr = isActive ? String(leaderId) : '';
       stageCard.querySelectorAll('.tepa-menti-hrow[data-project-id], .tepa-menti-vcol[data-project-id], .tepa-menti-vlabel[data-label-id]').forEach(function (el) {
         var pid = el.getAttribute('data-project-id') || el.getAttribute('data-label-id');
-        el.classList.toggle('is-leader', isActive && pid === idStr);
+        el.classList.toggle('is-leader', isActive && ids.indexOf(pid) !== -1);
       });
     }
 
@@ -2489,7 +2736,9 @@
         if (!row) return;
         orderedRows.push(row);
         var v = Number(p.votes || 0);
-        var sharePct = (!state.hideResults && totalVotes > 0) ? Math.round((v / totalVotes) * 100) : 0;
+        var sharePct = !state.hideResults
+          ? (p.vote_pct != null ? Number(p.vote_pct) : (totalVotes > 0 ? Math.round((v / totalVotes) * 100) : 0))
+          : 0;
         var isZero = !state.hideResults && v === 0;
         var barPct = isZero ? 0 : ((!state.hideResults && maxVotes > 0 && v > 0) ? Math.max(2.5, (v / maxVotes) * 100) : 1);
         var barPctStr = isZero ? '0' : barPct.toFixed(2);
@@ -2586,7 +2835,9 @@
         orderedCols.push(col);
         orderedLbls.push(lbl);
         var v = Number(p.votes || 0);
-        var sharePct = (!state.hideResults && totalVotes > 0) ? Math.round((v / totalVotes) * 100) : 0;
+        var sharePct = !state.hideResults
+          ? (p.vote_pct != null ? Number(p.vote_pct) : (totalVotes > 0 ? Math.round((v / totalVotes) * 100) : 0))
+          : 0;
         var barH = (!state.hideResults && maxVotes > 0 && v > 0) ? Math.max(4, (v / maxVotes) * 96) : 3;
         var barHStr = barH.toFixed(2);
 
@@ -2660,19 +2911,21 @@
       return true;
     }
 
-    function updateWinnerRevealInPlace(topWinner, runners, totalVotes) {
+    function updateWinnerRevealInPlace(winnerSummary, ranked, totalVotes) {
+      var topWinner = (winnerSummary && winnerSummary.leader) || ranked[0];
+      var runners = (winnerSummary && Array.isArray(winnerSummary.runners_up)) ? winnerSummary.runners_up : ranked.slice(1, 4);
       var votesEl = root.querySelector('#tepa-reveal-votes');
       var pctEl = root.querySelector('#tepa-reveal-pct');
       if (topWinner && totalVotes > 0 && votesEl && pctEl) {
         var topVotes = Number(topWinner.votes || 0);
-        var topShare = Math.round((topVotes / totalVotes) * 100);
+        var topShare = topWinner.vote_pct != null ? Number(topWinner.vote_pct) : Math.round((topVotes / totalVotes) * 100);
         animateNumber(votesEl, topVotes, function (n) { return String(Math.round(n)); }, 380);
         animateNumber(pctEl, topShare, function (n) { return Math.round(n) + '%'; }, 380);
         (runners || []).forEach(function (rn, idx) {
           var rEl = root.querySelector('[data-runner-idx="' + idx + '"]');
           if (rEl) {
             var rVotes = Number(rn.votes || 0);
-            var rPct = Math.round((rVotes / totalVotes) * 100);
+            var rPct = rn.vote_pct != null ? Number(rn.vote_pct) : Math.round((rVotes / totalVotes) * 100);
             rEl.textContent = rVotes + ' votes (' + rPct + '%)';
           }
         });
@@ -2701,17 +2954,39 @@
       var isSimplePoll = Boolean(activePoll && activePoll.poll_type === 'simple');
       var stageMode = currentStageMode();
       var cfg = Store.getConfig();
+      var sceneEnabled = isStageSceneEnabled(stageMode, settings, cfg.pageAvailability);
       var quizTargetUrl = absUrl(cfg.quizUrl || 'quiz.html');
       var voteTargetUrl = absUrl(cfg.voteUrl || 'vote.html');
 
       var projects = (dash.projects_with_votes || []).slice();
-      var totalVotes = projects.reduce(function (acc, p) { return acc + (Number(p.votes) || 0); }, 0);
-      var maxVotes = projects.reduce(function (acc, p) { return Math.max(acc, p.votes || 0); }, 0);
+      var totalVotes = dash.total_votes != null
+        ? Number(dash.total_votes)
+        : projects.reduce(function (acc, p) { return acc + (Number(p.votes) || 0); }, 0);
+      var ranked = (Array.isArray(dash.ranked_projects) && dash.ranked_projects.length === projects.length)
+        ? dash.ranked_projects.slice()
+        : projects.slice().sort(function (a, b) {
+            if ((b.votes || 0) !== (a.votes || 0)) return (b.votes || 0) - (a.votes || 0);
+            return (a.sort_order || a.slot_number) - (b.sort_order || b.slot_number);
+          });
+      var maxVotes = ranked.length
+        ? Number(ranked[0].votes || 0)
+        : projects.reduce(function (acc, p) { return Math.max(acc, p.votes || 0); }, 0);
 
-      var ranked = projects.slice().sort(function (a, b) {
-        if ((b.votes || 0) !== (a.votes || 0)) return (b.votes || 0) - (a.votes || 0);
-        return (a.sort_order || a.slot_number) - (b.sort_order || b.slot_number);
-      });
+      var winnerSummary = dash.winner_summary || {
+        has_winner: totalVotes > 0 && maxVotes > 0,
+        is_tie: totalVotes > 0 && maxVotes > 0 && ranked.filter(function (p) { return Number(p.votes || 0) === maxVotes; }).length > 1,
+        tied_count: (totalVotes > 0 && maxVotes > 0) ? ranked.filter(function (p) { return Number(p.votes || 0) === maxVotes; }).length : 0,
+        max_votes: maxVotes,
+        total_votes: totalVotes,
+        leader: (totalVotes > 0 && maxVotes > 0) ? ranked[0] : null,
+        tied_leaders: (totalVotes > 0 && maxVotes > 0) ? ranked.filter(function (p) { return Number(p.votes || 0) === maxVotes; }) : [],
+        runners_up: (totalVotes > 0 && maxVotes > 0) ? ranked.filter(function (p) { return Number(p.votes || 0) < maxVotes; }).slice(0, 3) : []
+      };
+      var tiedLeaders = Array.isArray(winnerSummary.tied_leaders) ? winnerSummary.tied_leaders : [];
+      var leaderIds = tiedLeaders.map(function (p) { return p.id; });
+      if (!leaderIds.length && ranked[0] && totalVotes > 0 && Number(ranked[0].votes || 0) > 0) {
+        leaderIds = [ranked[0].id];
+      }
 
       var displayList = state.sortMode === 'votes'
         ? ranked
@@ -2730,10 +3005,10 @@
       var projectsMetaSig = projects.map(function (p) {
         return p.id + ':' + (p.slot_number || 0) + ':' + (p.project_title || '') + ':' + (p.category_name || '');
       }).join(';');
-      var topWinnerForKey = ranked[0] || {};
+      var topWinnerForKey = winnerSummary.leader || ranked[0] || {};
       var effHeadline = (activePoll && activePoll.voting_headline) || settings.voting_headline || '';
       var quizWinnersRevealedForKey = Boolean(settings.reveal_quiz_winners || qsForKey.reveal_quiz_winners);
-      var runnerIdsSig = ranked.slice(1, 4).map(function (r) { return r.id; }).join(',');
+      var tiedIdsSig = leaderIds.join(',');
       var renderKey = [
         stageMode, state.theme, state.chartType, state.verticalScope,
         state.hideResults, state.sortMode, mode,
@@ -2741,16 +3016,21 @@
         (activePoll && activePoll.title) || '',
         projects.length, projectsMetaSig, effHeadline, settings.event_title || '',
         (activeQuiz && activeQuiz.title) || '', (activeQuiz && activeQuiz.voucher_title) || '',
+        (settings.voting_ends_at ? '1' : '0'),
+        (sceneEnabled ? '1' : '0'),
+        String((cfg.pageAvailability && cfg.pageAvailability.message) || ''),
         stageMode === 'quiz_qr'
           ? (quizWinnersRevealedForKey + ':' + (qsForKey.max_vouchers || 10) + ':' + (quizWinnersRevealedForKey ? winnersSig : ''))
           : '',
         stageMode === 'winner_reveal'
-          ? ((totalVotes > 0 ? '1' : '0') + ':' + (topWinnerForKey.id || 0))
+          ? ((winnerSummary.has_winner ? '1' : '0') + ':' + (winnerSummary.is_tie ? 'T' : 'S') + ':' + (tiedIdsSig || (topWinnerForKey.id || 0)))
           : ''
       ].join('|');
 
       var existingStageEl = root.querySelector('.tepa-menti-stage');
       if (existingStageEl && state.lastRenderKey === renderKey) {
+        syncLiveTimerInPlace();
+        if (!sceneEnabled) return;
         var liveWorkspaceEl = root.querySelector('.tepa-menti-workspace');
         if (liveWorkspaceEl) liveWorkspaceEl.classList.toggle('is-qr-hidden', !state.showQrSidebar);
         if (stageMode === 'live_voting') {
@@ -2758,7 +3038,7 @@
             ? updateHorizontalInPlace(ranked, displayList, totalVotes, maxVotes)
             : updateVerticalInPlace(visibleCols, totalVotes, maxVotes);
           if (updated) {
-            applyLeaderState(ranked[0] ? ranked[0].id : null, Boolean(ranked[0] && totalVotes > 0 && !state.hideResults && Number(ranked[0].votes) > 0));
+            applyLeaderState(leaderIds, Boolean(winnerSummary.has_winner && !state.hideResults));
             return;
           }
         } else if (stageMode === 'quiz_qr') {
@@ -2766,7 +3046,7 @@
         } else if (stageMode === 'vote_qr') {
           return;
         } else if (stageMode === 'winner_reveal') {
-          if (updateWinnerRevealInPlace(ranked[0], ranked.slice(1, 4), totalVotes)) return;
+          if (updateWinnerRevealInPlace(winnerSummary, ranked, totalVotes)) return;
         }
       }
 
@@ -2800,6 +3080,14 @@
 
       var broadcastFooter =
         '<footer class="tepa-winner-footer">' +
+        '  <div id="tepa-footer-timer-bar" class="tepa-footer-timer-bar" hidden></div>' +
+        '  <div id="tepa-live-vote-timer" class="tepa-footer-timer" role="timer" aria-live="polite" hidden>' +
+        '    <span class="tepa-footer-timer-dot" aria-hidden="true"></span>' +
+        '    <div class="tepa-footer-timer-text">' +
+        '      <span class="tepa-footer-timer-lbl">TIME REMAINING</span>' +
+        '      <strong class="tepa-footer-timer-val">00:00</strong>' +
+        '    </div>' +
+        '  </div>' +
         '  <img class="tepa-winner-footer-logo" src="' + esc(assetUrl('totalenergies-logo.png')) + '" alt="TotalEnergies">' +
         '</footer>';
 
@@ -2808,7 +3096,7 @@
         : (stageMode === 'vote_qr'
           ? esc(isSimplePoll ? ((activePoll && activePoll.title) || 'Live Voting') : 'Best of the Best')
           : (stageMode === 'winner_reveal'
-            ? esc(isSimplePoll ? (effHeadline || (activePoll && activePoll.title) || 'Poll Results') : ((settings.event_title || 'TEPA Performance Award 2026') + ' · Best of the Best'))
+            ? esc(isSimplePoll ? (effHeadline || (activePoll && activePoll.title) || 'Poll Results') : ((settings.event_title || 'TEPA Performance Award 2026') + ' · Public Vote'))
             : esc(effHeadline || 'Which finalist project deserves the Best of the Best?')));
 
       var voteHeaderHtml =
@@ -2821,7 +3109,50 @@
 
       var workspaceHtml = '';
 
-      if (stageMode === 'quiz_qr') {
+      if (!sceneEnabled) {
+        var sceneCopyMap = {
+          quiz_qr: {
+            pill: 'WELCOME QUIZ',
+            title: 'Welcome Quiz Currently Unavailable',
+            msg: 'The Welcome Quiz screen is currently paused. Please follow the host\'s announcements in the auditorium.'
+          },
+          vote_qr: {
+            pill: 'LIVE VOTING',
+            title: 'Voting Screen Currently Unavailable',
+            msg: 'The voting QR screen is currently paused. Please wait for the host\'s next announcement.'
+          },
+          live_voting: {
+            pill: 'LIVE RESULTS',
+            title: 'Live Results Currently Unavailable',
+            msg: 'Live voting results are temporarily hidden. Please stay tuned for the next update from the stage.'
+          },
+          winner_reveal: {
+            pill: 'AWARD REVEAL',
+            title: 'Winner Reveal Coming Shortly',
+            msg: 'The winner announcement is not live yet. Please stay tuned for the official reveal on stage.'
+          }
+        };
+        var masterLiveOff = (settings.live_page_enabled === false) || (settings.live_page_enabled == null && cfg.pageAvailability && cfg.pageAvailability.live === false);
+        var copy = (!masterLiveOff && sceneCopyMap[stageMode]) || {
+          pill: settings.event_title || 'TEPA PERFORMANCE AWARD 2026',
+          title: 'Stage Screen Temporarily Unavailable',
+          msg: 'This auditorium display is currently paused. Please follow the host\'s instructions on stage.'
+        };
+        var customUnavailMsg = String((cfg.pageAvailability && cfg.pageAvailability.message) || '').trim();
+        var sceneBodyMsg = customUnavailMsg || copy.msg;
+        workspaceHtml =
+          '<div class="tepa-stage-unavail">' +
+          '  <div class="tepa-winner-glow" aria-hidden="true"></div>' +
+          '  <div class="tepa-stage-unavail-card" role="status" aria-live="polite">' +
+          '    <div class="tepa-unavail-rainbow"></div>' +
+          '    <div class="tepa-stage-unavail-body">' +
+          '      <div class="tepa-stage-unavail-pill">' + esc(copy.pill) + '</div>' +
+          '      <h1 class="tepa-stage-unavail-title">' + esc(copy.title) + '</h1>' +
+          '      <p class="tepa-stage-unavail-msg">' + esc(sceneBodyMsg) + '</p>' +
+          '    </div>' +
+          '  </div>' +
+          '</div>';
+      } else if (stageMode === 'quiz_qr') {
         var qs = dash.quiz_stats || { total_participants: 0, vouchers_awarded: 0, max_vouchers: 10, winners: [] };
         var prizeTitle = (activeQuiz && activeQuiz.voucher_title) || 'Café Bonjour Breakfast Voucher';
         var quizWinnersRevealed = Boolean(settings.reveal_quiz_winners || qs.reveal_quiz_winners);
@@ -2907,9 +3238,12 @@
           '  </div>' +
           '</div>';
       } else if (stageMode === 'winner_reveal') {
-        var topWinner = ranked[0];
-        var hasWinner = Boolean(topWinner && totalVotes > 0);
-        var pctWin = hasWinner ? Math.round((topWinner.votes / totalVotes) * 100) : 0;
+        var topWinner = winnerSummary.leader || ranked[0];
+        var hasWinner = Boolean(winnerSummary.has_winner && topWinner);
+        var isTieWinner = Boolean(hasWinner && winnerSummary.is_tie && tiedLeaders.length > 1);
+        var pctWin = hasWinner
+          ? (topWinner.vote_pct != null ? Number(topWinner.vote_pct) : Math.round((topWinner.votes / totalVotes) * 100))
+          : 0;
         var eventLabel = isSimplePoll
           ? ((activePoll && activePoll.title) || 'Live Poll Results')
           : (settings.event_title || 'TEPA Performance Award 2026');
@@ -2930,6 +3264,47 @@
           '<path opacity="0.88" d="M959.656 170.031L962.006 174.878L967.294 175.612L963.475 179.284L964.356 184.572L959.656 182.075L954.956 184.572L955.838 179.284L952.019 175.612L957.306 174.878L959.656 170.031Z" fill="#FFFFFF"/>' +
           '</svg>';
 
+        var winnerBodyHtml = '';
+        if (!hasWinner) {
+          winnerBodyHtml = '<div class="tepa-winner-waiting w-anim w-d5">Waiting for votes. The winner will be revealed here.</div>';
+        } else if (isTieWinner) {
+          winnerBodyHtml =
+            '<div class="tepa-winner-tie-list w-anim-name w-d5">' +
+            tiedLeaders.map(function (tw) {
+              return (
+                '<div class="tepa-winner-tie-item">' +
+                (tw.category_name
+                  ? '<div class="tepa-winner-tie-cat">Category ' + esc(pad2(tw.slot_number)) + ' · ' + esc(tw.category_name) + '</div>'
+                  : '') +
+                '  <div class="tepa-winner-tie-title">' + esc(tw.project_title) + '</div>' +
+                ((!isSimplePoll && tw.team_name)
+                  ? '<div class="tepa-winner-tie-team">' + esc(tw.team_name) + '</div>'
+                  : '') +
+                '</div>'
+              );
+            }).join('') +
+            '</div>' +
+            '<div class="tepa-winner-stats w-anim w-d8">' +
+            '  <div class="tepa-winner-stat"><strong id="tepa-reveal-votes">' + esc(topWinner.votes) + '</strong><span>votes each</span></div>' +
+            '  <div class="tepa-winner-stat-sep" aria-hidden="true"></div>' +
+            '  <div class="tepa-winner-stat"><strong id="tepa-reveal-pct" class="is-gold">' + pctWin + '%</strong><span>each of all votes</span></div>' +
+            '</div>';
+        } else {
+          winnerBodyHtml =
+            (topWinner.category_name
+              ? '<div class="tepa-winner-cat w-anim w-d5">Category ' + esc(pad2(topWinner.slot_number)) + ' · ' + esc(topWinner.category_name) + '</div>'
+              : '') +
+            '<div class="tepa-winner-name w-anim-name w-d6">' + esc(topWinner.project_title) + '</div>' +
+            ((!isSimplePoll && topWinner.team_name)
+              ? '<div class="tepa-winner-team w-anim w-d7">' + esc(topWinner.team_name) + '</div>'
+              : '') +
+            '<div class="tepa-winner-stats w-anim w-d8">' +
+            '  <div class="tepa-winner-stat"><strong id="tepa-reveal-votes">' + esc(topWinner.votes) + '</strong><span>votes</span></div>' +
+            '  <div class="tepa-winner-stat-sep" aria-hidden="true"></div>' +
+            '  <div class="tepa-winner-stat"><strong id="tepa-reveal-pct" class="is-gold">' + pctWin + '%</strong><span>of all votes</span></div>' +
+            '</div>';
+        }
+
         workspaceHtml =
           '<div class="tepa-menti-spotlight tepa-winner-stage' + (hasWinner ? '' : ' is-empty') + '">' +
           '  <div class="tepa-winner-glow" aria-hidden="true"></div>' +
@@ -2941,22 +3316,9 @@
           '  <div class="tepa-winner-content">' +
           '    <div class="tepa-winner-trophy w-anim w-d1">' + trophySvg + '</div>' +
           '    <div class="tepa-winner-eyebrow w-anim w-d2">★ ' + esc(eventLabel) + '</div>' +
-          '    <h2 class="tepa-winner-kicker tepa-rainbow-text w-anim-title w-d3">' + (isSimplePoll ? 'WINNING CHOICE' : 'BEST OF THE BEST') + '</h2>' +
+          '    <h2 class="tepa-winner-kicker tepa-rainbow-text w-anim-title w-d3">' + (isTieWinner ? 'TIE FOR 1ST PLACE' : (isSimplePoll ? 'WINNING CHOICE' : 'PUBLIC VOTE')) + '</h2>' +
           '    <div class="tepa-winner-divider w-anim-line w-d4" aria-hidden="true"></div>' +
-          (hasWinner
-            ? ((topWinner.category_name
-                ? '<div class="tepa-winner-cat w-anim w-d5">Category ' + esc(pad2(topWinner.slot_number)) + ' · ' + esc(topWinner.category_name) + '</div>'
-                : '') +
-              '<div class="tepa-winner-name w-anim-name w-d6">' + esc(topWinner.project_title) + '</div>' +
-              ((!isSimplePoll && topWinner.team_name)
-                ? '<div class="tepa-winner-team w-anim w-d7">' + esc(topWinner.team_name) + '</div>'
-                : '') +
-              '<div class="tepa-winner-stats w-anim w-d8">' +
-              '  <div class="tepa-winner-stat"><strong id="tepa-reveal-votes">' + esc(topWinner.votes) + '</strong><span>votes</span></div>' +
-              '  <div class="tepa-winner-stat-sep" aria-hidden="true"></div>' +
-              '  <div class="tepa-winner-stat"><strong id="tepa-reveal-pct" class="is-gold">' + pctWin + '%</strong><span>of all votes</span></div>' +
-              '</div>')
-            : '<div class="tepa-winner-waiting w-anim w-d5">Waiting for votes. The winner will be revealed here.</div>') +
+          winnerBodyHtml +
           '  </div>' +
           '</div>';
       } else {
@@ -2965,7 +3327,9 @@
           var colsCount = visibleCols.length || 5;
           var vColsHtml = visibleCols.map(function (p) {
             var v = Number(p.votes || 0);
-            var sharePct = (!state.hideResults && totalVotes > 0) ? Math.round((v / totalVotes) * 100) : 0;
+            var sharePct = !state.hideResults
+              ? (p.vote_pct != null ? Number(p.vote_pct) : (totalVotes > 0 ? Math.round((v / totalVotes) * 100) : 0))
+              : 0;
             var barH = (!state.hideResults && maxVotes > 0 && v > 0) ? Math.max(4, (v / maxVotes) * 96) : 3;
             var barHStr = barH.toFixed(2);
             return (
@@ -2997,7 +3361,9 @@
         } else {
           var hRowsHtml = displayList.map(function (p, idx) {
             var v = Number(p.votes || 0);
-            var sharePct = (!state.hideResults && totalVotes > 0) ? Math.round((v / totalVotes) * 100) : 0;
+            var sharePct = !state.hideResults
+              ? (p.vote_pct != null ? Number(p.vote_pct) : (totalVotes > 0 ? Math.round((v / totalVotes) * 100) : 0))
+              : 0;
             var isZero = !state.hideResults && v === 0;
             var barPct = isZero ? 0 : ((!state.hideResults && maxVotes > 0 && v > 0) ? Math.max(2.5, (v / maxVotes) * 100) : 1);
             var barPctStr = isZero ? '0' : barPct.toFixed(2);
@@ -3056,16 +3422,23 @@
         return;
       }
 
+      var snapTopWinner = winnerSummary.leader || ranked[0];
+      var snapTopVotes = snapTopWinner ? Number(snapTopWinner.votes || 0) : 0;
+      var snapTopPct = snapTopWinner
+        ? (snapTopWinner.vote_pct != null ? Number(snapTopWinner.vote_pct) : (totalVotes > 0 ? Math.round((snapTopVotes / totalVotes) * 100) : 0))
+        : 0;
       var stageSnap = {
         stageMode: stageMode,
+        sceneEnabled: sceneEnabled,
         chartType: state.chartType,
         showQrSidebar: state.showQrSidebar,
         quizTargetUrl: quizTargetUrl,
         voteTargetUrl: voteTargetUrl,
-        topVotes: ranked[0] ? Number(ranked[0].votes || 0) : 0,
+        topVotes: snapTopVotes,
+        topPct: snapTopPct,
         totalVotes: totalVotes,
-        leaderId: ranked[0] ? ranked[0].id : null,
-        leaderActive: Boolean(ranked[0] && totalVotes > 0 && !state.hideResults && Number(ranked[0].votes) > 0),
+        leaderIds: leaderIds,
+        leaderActive: Boolean(winnerSummary.has_winner && !state.hideResults),
         bodyHtml: headlineRow + workspaceHtml
       };
 
@@ -3074,17 +3447,21 @@
         if (hostStage) {
           hostStage.setAttribute('data-stage-mode', snap.stageMode);
         }
-        if (snap.stageMode !== 'winner_reveal') {
+        if (!snap.sceneEnabled || snap.stageMode !== 'winner_reveal') {
           stopStageConfetti();
         }
         targetEl.innerHTML = snap.bodyHtml;
+        if (!snap.sceneEnabled) {
+          syncLiveTimerInPlace();
+          return;
+        }
         if (snap.stageMode === 'quiz_qr') {
           renderQR(targetEl.querySelector('#tepa-stage-quiz-qr'), snap.quizTargetUrl);
         } else if (snap.stageMode === 'vote_qr') {
           renderQR(targetEl.querySelector('#tepa-stage-vote-qr-hero'), snap.voteTargetUrl);
         } else if (snap.stageMode === 'live_voting') {
           renderQR(targetEl.querySelector('#tepa-stage-vote-qr'), snap.voteTargetUrl);
-          applyLeaderState(snap.leaderId, snap.leaderActive);
+          applyLeaderState(snap.leaderIds, snap.leaderActive);
           if (snap.chartType === 'horizontal') {
             targetEl.querySelectorAll('.tepa-menti-hfill').forEach(function (el) {
               setAnimatedBar(el, Number(el.getAttribute('data-target-pct') || 0), 'h', el.classList.contains('is-zero'), true);
@@ -3099,10 +3476,11 @@
         } else if (snap.stageMode === 'winner_reveal') {
           if (snap.totalVotes > 0) {
             animateNumber(targetEl.querySelector('#tepa-reveal-votes'), snap.topVotes, function (n) { return String(Math.round(n)); }, 1100, 0);
-            animateNumber(targetEl.querySelector('#tepa-reveal-pct'), Math.round((snap.topVotes / snap.totalVotes) * 100), function (n) { return Math.round(n) + '%'; }, 1100, 0);
+            animateNumber(targetEl.querySelector('#tepa-reveal-pct'), snap.topPct, function (n) { return Math.round(n) + '%'; }, 1100, 0);
             launchStageConfetti();
           }
         }
+        syncLiveTimerInPlace();
       }
 
       if (stageEl && bodyEl) {
@@ -3220,17 +3598,58 @@
       }
     });
 
+    function syncLiveTimerInPlace() {
+      var timerEl = root.querySelector('#tepa-live-vote-timer');
+      var barEl = root.querySelector('#tepa-footer-timer-bar');
+      var footerEl = root.querySelector('.tepa-winner-footer');
+      if (!timerEl && !barEl) return;
+
+      var s = (state.dash && state.dash.settings) || {};
+      var info = getVotingTimerState(s, state.serverOffsetMs);
+      var stageModeNow = currentStageMode();
+      var cfgAvailNow = (Store.getConfig && Store.getConfig().pageAvailability) || {};
+      var show = stageModeNow === 'live_voting' && isStageSceneEnabled(stageModeNow, s, cfgAvailNow) && info.hasTimer;
+
+      if (timerEl) {
+        timerEl.hidden = !show;
+        timerEl.className = 'tepa-footer-timer' + (show ? (' is-' + info.urgency) : '');
+        if (show) {
+          var lbl = timerEl.querySelector('.tepa-footer-timer-lbl');
+          if (lbl) lbl.textContent = info.expired ? 'VOTING CLOSED' : 'TIME REMAINING';
+          var val = timerEl.querySelector('.tepa-footer-timer-val');
+          if (val) {
+            val.hidden = info.expired;
+            val.textContent = info.formatted;
+          }
+        }
+      }
+
+      var totalSecs = Number(s.voting_timer_seconds || 0);
+      var showBar = show && totalSecs > 0;
+      if (footerEl) footerEl.classList.toggle('has-timer-bar', showBar);
+      if (barEl) {
+        barEl.hidden = !showBar;
+        if (showBar) {
+          var ratio = info.expired ? 0 : Math.max(0, Math.min(1, (info.remainingMs || 0) / (totalSecs * 1000)));
+          barEl.className = 'tepa-footer-timer-bar is-' + info.urgency;
+          barEl.style.transform = 'scaleX(' + ratio.toFixed(4) + ')';
+        }
+      }
+    }
+
     refresh();
     unsubscribe = Store.subscribeRealtime(function () {
       refresh();
     });
     safetyPoll = setInterval(refresh, 3000);
+    var liveTimerInterval = setInterval(syncLiveTimerInPlace, 500);
     global.addEventListener('beforeunload', function () {
       if (stageSwapTimer) clearTimeout(stageSwapTimer);
       if (stageSwapRaf) cancelAnimationFrame(stageSwapRaf);
       stopStageAnimator();
       if (unsubscribe) unsubscribe();
       if (safetyPoll) clearInterval(safetyPoll);
+      if (liveTimerInterval) clearInterval(liveTimerInterval);
     });
   }
 
@@ -3294,7 +3713,9 @@
       sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
       moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
       list: '<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>',
-      globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>'
+      globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+      clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+      menu: '<line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/>'
     };
 
     function icon(name, size) {
@@ -3322,6 +3743,10 @@
       data: null,
       guardData: null,
       privacyData: null,
+      pageAvailability: initCfg.pageAvailability || { quiz: true, vote: true, live: true, live_quiz_qr: true, live_vote_qr: true, live_voting: true, live_winner: true, message: '' },
+      serverOffsetMs: 0,
+      timerMinsDraft: 5,
+      timerSecsDraft: 0,
       loading: true,
       saving: false,
       notice: '',
@@ -3330,10 +3755,22 @@
       dirtyProjects: {},
       dirtyQuestions: {},
       confirmModal: null,
-      hasAnimatedKpis: false
+      hasAnimatedKpis: false,
+      mobileNavOpen: false
     };
     var unsubscribe = null;
     var noticeTimer = null;
+
+    function setMobileNavOpen(open) {
+      state.mobileNavOpen = Boolean(open);
+      var shellEl = root.querySelector('#tepa-bo-shell');
+      if (shellEl) shellEl.classList.toggle('is-mobile-nav-open', state.mobileNavOpen);
+      var mBtn = root.querySelector('[data-action="toggle-mobile-nav"]');
+      if (mBtn) mBtn.setAttribute('aria-expanded', state.mobileNavOpen ? 'true' : 'false');
+      try {
+        if (document.body) document.body.classList.toggle('tepa-bo-nav-lock', state.mobileNavOpen);
+      } catch (e) {}
+    }
 
     function t(key, vars) {
       return AdminI18n.t(state.lang, key, vars);
@@ -3481,17 +3918,25 @@
       var activeProjects = pollProjects.filter(function (p) { return getProjectDraft(p).is_active !== false; });
       var quizzes = (data && data.quizzes) || [];
       var activeQuiz = quizzes.find(function (q) { return q.id === s.active_quiz_id; }) || quizzes[0] || null;
-      var totalVotes = activeProjects.reduce(function (acc, p) { return acc + (Number(p.votes) || 0); }, 0);
       var sortedProjects = activeProjects.slice().sort(function (a, b) {
         return (Number(b.votes) || 0) - (Number(a.votes) || 0) || (a.sort_order || a.slot_number) - (b.sort_order || b.slot_number);
       });
-      var leader = totalVotes > 0 ? sortedProjects[0] : null;
-      var leaderPct = leader && totalVotes > 0 ? Math.round(((leader.votes || 0) / totalVotes) * 100) : 0;
+      var hasDirtyActiveToggle = Object.keys(state.dirtyProjects).length > 0;
+      var sk = (!hasDirtyActiveToggle && data && data.kpis) ? data.kpis : null;
+      var totalVotes = sk ? Number(sk.total_votes || 0) : activeProjects.reduce(function (acc, p) { return acc + (Number(p.votes) || 0); }, 0);
+      var maxVotes = sortedProjects.length ? Number(sortedProjects[0].votes || 0) : 0;
+      var tiedLeaders = sk && Array.isArray(sk.tied_leaders)
+        ? sk.tied_leaders
+        : (totalVotes > 0 && maxVotes > 0 ? sortedProjects.filter(function (p) { return Number(p.votes || 0) === maxVotes; }) : []);
+      var isTie = sk ? Boolean(sk.is_tie) : tiedLeaders.length > 1;
+      var tiedCount = sk ? Number(sk.tied_count || tiedLeaders.length) : tiedLeaders.length;
+      var leader = sk ? (sk.leader || null) : (totalVotes > 0 ? sortedProjects[0] : null);
+      var leaderPct = sk ? Number(sk.leader_pct || 0) : (leader && totalVotes > 0 ? Math.round(((leader.votes || 0) / totalVotes) * 100) : 0);
       var voucherWinners = subs.filter(function (x) { return x.is_voucher_winner; });
-      var redeemedCount = voucherWinners.filter(function (x) { return x.voucher_claimed; }).length;
-      var passedCount = subs.filter(function (x) { return x.passed_criteria; }).length;
-      var maxVouchers = Number((activeQuiz && activeQuiz.max_vouchers) || s.max_vouchers || 10);
-      var voucherPct = maxVouchers > 0 ? Math.min(100, Math.round((voucherWinners.length / maxVouchers) * 100)) : 0;
+      var redeemedCount = sk ? Number(sk.redeemed_count || 0) : voucherWinners.filter(function (x) { return x.voucher_claimed; }).length;
+      var passedCount = sk ? Number(sk.passed_count || 0) : subs.filter(function (x) { return x.passed_criteria; }).length;
+      var maxVouchers = sk ? Number(sk.max_vouchers || 10) : Number((activeQuiz && activeQuiz.max_vouchers) || s.max_vouchers || 10);
+      var voucherPct = sk ? Number(sk.voucher_pct || 0) : (maxVouchers > 0 ? Math.min(100, Math.round((voucherWinners.length / maxVouchers) * 100)) : 0);
       return {
         s: s,
         subs: subs,
@@ -3506,6 +3951,9 @@
         sortedProjects: sortedProjects,
         totalVotes: totalVotes,
         leader: leader,
+        isTie: isTie,
+        tiedCount: tiedCount,
+        tiedLeaders: tiedLeaders,
         leaderPct: leaderPct,
         voucherWinners: voucherWinners,
         redeemedCount: redeemedCount,
@@ -3524,22 +3972,32 @@
       if (el) animateNumber(el, k.totalVotes, function (n) { return String(Math.round(n)); }, 520, initFromZero);
       el = root.querySelector('[data-kpi-votes-badge]');
       if (el) {
-        el.textContent = k.s.voting_open ? t('kpiVotingOpen') : t('kpiVotingClosed');
-        el.className = 'tepa-bo-badge ' + (k.s.voting_open ? 'is-green' : 'is-red');
+        var effVoteOpen = getVotingTimerState(k.s, state.serverOffsetMs).effectivelyOpen;
+        el.textContent = effVoteOpen ? t('kpiVotingOpen') : t('kpiVotingClosed');
+        el.className = 'tepa-bo-badge ' + (effVoteOpen ? 'is-green' : 'is-red');
       }
       el = root.querySelector('[data-kpi-votes-sub]');
       if (el) el.textContent = t(k.isSimpleActivePoll ? 'kpiVotesSubOpts' : 'kpiVotesSubProjs', { round: k.s.vote_epoch || 1, count: k.activeProjects.length });
 
       el = root.querySelector('[data-kpi-leader]');
       if (el) {
-        el.textContent = k.leader ? k.leader.project_title : t('kpiNoVotesYet');
-        el.title = k.leader ? k.leader.project_title : '';
+        if (k.isTie && k.tiedLeaders.length > 1) {
+          el.textContent = t('kpiTieLeader', { count: k.tiedCount });
+          el.title = k.tiedLeaders.map(function (x) { return x.project_title; }).join(' · ');
+        } else {
+          el.textContent = k.leader ? k.leader.project_title : t('kpiNoVotesYet');
+          el.title = k.leader ? k.leader.project_title : '';
+        }
       }
       el = root.querySelector('[data-kpi-leader-sub]');
       if (el) {
-        el.textContent = k.leader
-          ? (t('kpiLeaderVotes', { votes: k.leader.votes || 0, pct: k.leaderPct }) + (k.leader.category_name ? (' · ' + k.leader.category_name) : ''))
-          : t('kpiWaitingVote');
+        if (k.isTie && k.leader) {
+          el.textContent = t('kpiLeaderVotes', { votes: k.leader.votes || 0, pct: k.leaderPct }) + ' · ' + k.tiedLeaders.map(function (x) { return x.project_title; }).join(' / ');
+        } else {
+          el.textContent = k.leader
+            ? (t('kpiLeaderVotes', { votes: k.leader.votes || 0, pct: k.leaderPct }) + (k.leader.category_name ? (' · ' + k.leader.category_name) : ''))
+            : t('kpiWaitingVote');
+        }
       }
 
       el = root.querySelector('[data-kpi-quiz]');
@@ -3703,7 +4161,19 @@
           state.privacyData = null;
         } else {
           state.error = '';
+          state.serverOffsetMs = computeServerOffsetMs(res.server_now);
           state.data = res;
+          if (mode === 'demo' && res.settings) {
+            state.pageAvailability = Object.assign({}, state.pageAvailability, {
+              quiz: res.settings.quiz_page_enabled !== false,
+              vote: res.settings.vote_page_enabled !== false,
+              live: res.settings.live_page_enabled !== false,
+              live_quiz_qr: res.settings.live_quiz_qr_enabled !== false,
+              live_vote_qr: res.settings.live_vote_qr_enabled !== false,
+              live_voting: res.settings.live_voting_enabled !== false,
+              live_winner: res.settings.live_winner_enabled !== false
+            });
+          }
           if (mode === 'supabase') {
             try {
               var gRes = await Store.voteGuardAdmin(state.pin || '2026', 'get_status');
@@ -3855,14 +4325,50 @@
         slot.innerHTML = '';
         return;
       }
+      var m = state.confirmModal;
+      if (m.kind === 'tiebreaker') {
+        var tbItemsHtml = (m.tiedLeaders || []).map(function (p) {
+          return (
+            '<div class="tepa-bo-tb-item">' +
+            '  <strong>' + esc(p.project_title) + '</strong>' +
+            (p.category_name ? ('<span>' + esc(p.category_name) + '</span>') : '') +
+            '</div>'
+          );
+        }).join('');
+        slot.innerHTML =
+          '<div class="tepa-bo-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tepa-modal-title">' +
+          '  <div class="tepa-bo-modal">' +
+          '    <h3 id="tepa-modal-title" class="tepa-bo-card-title" style="font-size:17px;">' + esc(t('tbModalTitle')) + '</h3>' +
+          '    <p style="margin-top:8px;">' + esc(t('tbModalMsg', { count: (m.tiedLeaders || []).length, votes: m.maxVotes || 0 })) + '</p>' +
+          '    <div class="tepa-bo-tb-list">' + tbItemsHtml + '</div>' +
+          '    <p style="margin:0 0 12px;font-size:12.5px;color:#475569;">' + esc(t('tbModalPreserve')) + '</p>' +
+          (m.stillOpen ? '<p class="tepa-bo-tie-alert-note" style="margin-bottom:12px;">' + esc(t('tbAlertStillOpen')) + '</p>' : '') +
+          '    <div class="tepa-bo-field" style="margin-bottom:0;">' +
+          '      <label class="tepa-bo-label" for="tepa-tb-timer-select">' + esc(t('tbModalTimerLabel')) + '</label>' +
+          '      <select id="tepa-tb-timer-select" class="tepa-bo-input">' +
+          '        <option value="60">' + esc(t('tbOpt60')) + '</option>' +
+          '        <option value="90" selected>' + esc(t('tbOpt90')) + '</option>' +
+          '        <option value="120">' + esc(t('tbOpt120')) + '</option>' +
+          '        <option value="180">' + esc(t('tbOpt180')) + '</option>' +
+          '        <option value="0">' + esc(t('tbOptNone')) + '</option>' +
+          '      </select>' +
+          '    </div>' +
+          '    <div class="tepa-bo-modal-actions">' +
+          '      <button type="button" class="tepa-bo-btn" data-action="cancel-confirm-modal">' + esc(t('cancel')) + '</button>' +
+          '      <button type="button" class="tepa-bo-btn tepa-bo-btn-primary" data-action="execute-confirm-modal">' + esc(t('tbModalConfirm')) + '</button>' +
+          '    </div>' +
+          '  </div>' +
+          '</div>';
+        return;
+      }
       slot.innerHTML =
         '<div class="tepa-bo-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tepa-modal-title">' +
         '  <div class="tepa-bo-modal">' +
-        '    <h3 id="tepa-modal-title" class="tepa-bo-card-title" style="font-size:17px;">' + esc(state.confirmModal.title) + '</h3>' +
-        '    <p style="margin-top:8px;">' + esc(state.confirmModal.message) + '</p>' +
+        '    <h3 id="tepa-modal-title" class="tepa-bo-card-title" style="font-size:17px;">' + esc(m.title) + '</h3>' +
+        '    <p style="margin-top:8px;">' + esc(m.message) + '</p>' +
         '    <div class="tepa-bo-modal-actions">' +
         '      <button type="button" class="tepa-bo-btn" data-action="cancel-confirm-modal">' + esc(t('cancel')) + '</button>' +
-        '      <button type="button" class="tepa-bo-btn tepa-bo-btn-danger" data-action="execute-confirm-modal">' + esc(state.confirmModal.confirmLabel) + '</button>' +
+        '      <button type="button" class="tepa-bo-btn tepa-bo-btn-danger" data-action="execute-confirm-modal">' + esc(m.confirmLabel) + '</button>' +
         '    </div>' +
         '  </div>' +
         '</div>';
@@ -4178,10 +4684,138 @@
         );
       }
 
+      function syncAdminTimerInPlace() {
+      if (!state.data || !state.data.settings) return;
+      var s = state.data.settings;
+      var tInfo = getVotingTimerState(s, state.serverOffsetMs);
+
+      var pill = root.querySelector('#tepa-bo-timer-pill');
+      if (pill) {
+        if (!tInfo.hasTimer) {
+          pill.textContent = t('vtNoTimer');
+          pill.className = 'tepa-bo-timer-pill is-idle';
+        } else if (tInfo.expired) {
+          pill.textContent = t('vtExpired');
+          pill.className = 'tepa-bo-timer-pill is-ended';
+        } else {
+          pill.textContent = t('vtEndsIn', { time: tInfo.formatted });
+          pill.className = 'tepa-bo-timer-pill is-' + tInfo.urgency;
+        }
+      }
+
+      var kpiBadge = root.querySelector('[data-kpi-votes-badge]');
+      if (kpiBadge) {
+        kpiBadge.textContent = tInfo.effectivelyOpen ? t('kpiVotingOpen') : t('kpiVotingClosed');
+        kpiBadge.className = 'tepa-bo-badge ' + (tInfo.effectivelyOpen ? 'is-green' : 'is-red');
+      }
+
+      var gateDesc = root.querySelector('[data-vote-gate-desc]');
+      if (gateDesc) {
+        gateDesc.textContent = tInfo.effectivelyOpen ? t('stVoteGateOpen') : t('stVoteGateClosed');
+      }
+    }
+
+    function renderPageAvailabilityCard() {
+        var pa = state.pageAvailability || { quiz: true, vote: true, live: true, live_quiz_qr: true, live_vote_qr: true, live_voting: true, live_winner: true, message: '' };
+        var rows = [
+          {
+            key: 'quiz',
+            enabled: pa.quiz !== false,
+            title: t('pgAvailQuizTitle'),
+            desc: pa.quiz !== false ? t('pgAvailQuizOn') : t('pgAvailQuizOff')
+          },
+          {
+            key: 'vote',
+            enabled: pa.vote !== false,
+            title: t('pgAvailVoteTitle'),
+            desc: pa.vote !== false ? t('pgAvailVoteOn') : t('pgAvailVoteOff')
+          },
+          {
+            key: 'live',
+            enabled: pa.live !== false,
+            title: t('pgAvailLiveTitle'),
+            desc: pa.live !== false ? t('pgAvailLiveOn') : t('pgAvailLiveOff')
+          }
+        ];
+        var sceneRows = [
+          {
+            key: 'live_quiz_qr',
+            enabled: pa.live_quiz_qr !== false,
+            title: t('pgAvailLiveQuizQrTitle'),
+            desc: pa.live_quiz_qr !== false ? t('pgAvailLiveQuizQrOn') : t('pgAvailLiveQuizQrOff')
+          },
+          {
+            key: 'live_vote_qr',
+            enabled: pa.live_vote_qr !== false,
+            title: t('pgAvailLiveVoteQrTitle'),
+            desc: pa.live_vote_qr !== false ? t('pgAvailLiveVoteQrOn') : t('pgAvailLiveVoteQrOff')
+          },
+          {
+            key: 'live_voting',
+            enabled: pa.live_voting !== false,
+            title: t('pgAvailLiveVotingTitle'),
+            desc: pa.live_voting !== false ? t('pgAvailLiveVotingOn') : t('pgAvailLiveVotingOff')
+          },
+          {
+            key: 'live_winner',
+            enabled: pa.live_winner !== false,
+            title: t('pgAvailLiveWinnerTitle'),
+            desc: pa.live_winner !== false ? t('pgAvailLiveWinnerOn') : t('pgAvailLiveWinnerOff')
+          }
+        ];
+        function renderAvailRow(rw) {
+          return (
+            '<div class="tepa-bo-gate-row">' +
+            '  <div style="min-width:0;flex:1;">' +
+            '    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '      <span class="tepa-bo-stage-title">' + esc(rw.title) + '</span>' +
+            '      <span class="tepa-bo-badge ' + (rw.enabled ? 'is-green' : 'is-red') + '">' + esc(rw.enabled ? t('pgAvailBadgeOn') : t('pgAvailBadgeOff')) + '</span>' +
+            '    </div>' +
+            '    <div class="tepa-bo-stage-desc">' + esc(rw.desc) + '</div>' +
+            '  </div>' +
+            '  <label class="tepa-bo-switch" aria-label="' + esc(rw.title) + '">' +
+            '    <input type="checkbox" class="tepa-bo-switch-input" data-action="toggle-page-avail" data-page="' + rw.key + '" ' + (rw.enabled ? 'checked' : '') + '>' +
+            '    <span class="tepa-bo-switch-track"><span class="tepa-bo-switch-thumb"></span></span>' +
+            '  </label>' +
+            '</div>'
+          );
+        }
+        return (
+          '<div class="tepa-bo-card" id="tepa-bo-page-avail-card" style="margin-bottom:16px;">' +
+          '  <div class="tepa-bo-card-head">' +
+          '    <div>' +
+          '      <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('lock', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('pgAvailTitle')) + '</h2></div>' +
+          '      <p class="tepa-bo-card-desc">' + esc(t('pgAvailDesc')) + '</p>' +
+          '    </div>' +
+          '  </div>' +
+          rows.map(renderAvailRow).join('') +
+          '  <div class="tepa-bo-avail-subhead">' + esc(t('pgAvailLiveScenesHead')) + '</div>' +
+          sceneRows.map(renderAvailRow).join('') +
+          '  <form id="tepa-page-avail-msg-form" style="margin-top:14px;padding-top:14px;border-top:1px solid #E2E8F0;">' +
+          '    <div class="tepa-bo-rules-grid" style="grid-template-columns:1fr auto;">' +
+          '      <div>' +
+          '        <label class="tepa-bo-label" for="tepa-page-avail-msg">' + esc(t('pgAvailMsgLabel')) + '</label>' +
+          '        <input id="tepa-page-avail-msg" class="tepa-bo-input" type="text" maxlength="280" placeholder="' + esc(t('pgAvailMsgPh')) + '" value="' + esc(pa.message || '') + '">' +
+          '      </div>' +
+          '      <div>' +
+          '        <button type="submit" class="tepa-bo-btn tepa-bo-btn-dark" style="height:40px;padding:0 18px;">' + icon('check', 14) + '<span>' + esc(t('pgAvailSaveMsg')) + '</span></button>' +
+          '      </div>' +
+          '    </div>' +
+          '  </form>' +
+          '</div>'
+        );
+      }
+
       if (state.tab === 'stage') {
+        var paStage = state.pageAvailability || {};
         var top5 = k.sortedProjects.slice(0, 5);
         var maxTopVotes = Math.max(1, Number((top5[0] && top5[0].votes) || 0));
         var barPalette = ['#E74425', '#2194D4', '#64BD75', '#8F4F9E', '#F77B39'];
+        var voteTimerInfo = getVotingTimerState(s, state.serverOffsetMs);
+        var voteTimerPillText = !voteTimerInfo.hasTimer
+          ? t('vtNoTimer')
+          : (voteTimerInfo.expired ? t('vtExpired') : t('vtEndsIn', { time: voteTimerInfo.formatted }));
+        var voteTimerPillCls = !voteTimerInfo.hasTimer ? 'is-idle' : (voteTimerInfo.expired ? 'is-ended' : ('is-' + voteTimerInfo.urgency));
 
         return (
           '<div class="tepa-bo-grid-2">' +
@@ -4200,6 +4834,7 @@
           '          <span class="tepa-bo-stage-title">' + esc(t('stMode1Title')) + '</span>' +
           '          <span class="tepa-bo-stage-desc">' + esc(t('stMode1Desc', { awarded: k.voucherWinners.length, max: k.maxVouchers, revealState: s.reveal_quiz_winners ? t('stWinnersAnnounced') : t('stWinnersHidden') })) + '</span>' +
           '        </span>' +
+          (paStage.live_quiz_qr === false ? '<span class="tepa-bo-badge is-red">' + esc(t('pgAvailBadgeOff')) + '</span>' : '') +
           (s.stage_mode === 'quiz_qr' ? '<span class="tepa-bo-badge is-green">' + esc(t('stLiveNow')) + '</span>' : '') +
           '      </button>' +
           '      <button type="button" class="tepa-bo-stage-card ' + (s.stage_mode === 'vote_qr' ? 'is-active' : '') + '" data-action="set-stage" data-val="vote_qr">' +
@@ -4208,6 +4843,7 @@
           '          <span class="tepa-bo-stage-title">' + esc(t('stModeVoteQrTitle')) + '</span>' +
           '          <span class="tepa-bo-stage-desc">' + esc(t('stModeVoteQrDesc')) + '</span>' +
           '        </span>' +
+          (paStage.live_vote_qr === false ? '<span class="tepa-bo-badge is-red">' + esc(t('pgAvailBadgeOff')) + '</span>' : '') +
           (s.stage_mode === 'vote_qr' ? '<span class="tepa-bo-badge is-green">' + esc(t('stLiveNow')) + '</span>' : '') +
           '      </button>' +
           '      <button type="button" class="tepa-bo-stage-card ' + (s.stage_mode === 'live_voting' ? 'is-active' : '') + '" data-action="set-stage" data-val="live_voting">' +
@@ -4216,6 +4852,7 @@
           '          <span class="tepa-bo-stage-title">' + esc(t('stMode2Title')) + '</span>' +
           '          <span class="tepa-bo-stage-desc">' + esc(t('stMode2Desc', { count: k.activeProjects.length })) + '</span>' +
           '        </span>' +
+          (paStage.live_voting === false ? '<span class="tepa-bo-badge is-red">' + esc(t('pgAvailBadgeOff')) + '</span>' : '') +
           (s.stage_mode === 'live_voting' ? '<span class="tepa-bo-badge is-green">' + esc(t('stLiveNow')) + '</span>' : '') +
           '      </button>' +
           '      <button type="button" class="tepa-bo-stage-card ' + (s.stage_mode === 'winner_reveal' ? 'is-active' : '') + '" data-action="set-stage" data-val="winner_reveal">' +
@@ -4224,6 +4861,7 @@
           '          <span class="tepa-bo-stage-title">' + esc(t('stMode3Title')) + '</span>' +
           '          <span class="tepa-bo-stage-desc">' + esc(t('stMode3Desc')) + '</span>' +
           '        </span>' +
+          (paStage.live_winner === false ? '<span class="tepa-bo-badge is-red">' + esc(t('pgAvailBadgeOff')) + '</span>' : '') +
           (s.stage_mode === 'winner_reveal' ? '<span class="tepa-bo-badge is-green">' + esc(t('stLiveNow')) + '</span>' : '') +
           '      </button>' +
           '    </div>' +
@@ -4258,12 +4896,49 @@
           '    <div class="tepa-bo-gate-row">' +
           '      <div>' +
           '        <div class="tepa-bo-stage-title">' + esc(k.isSimpleActivePoll ? t('stVoteGateSimple') : t('stVoteGateProjects')) + '</div>' +
-          '        <div class="tepa-bo-stage-desc">' + esc(s.voting_open ? t('stVoteGateOpen') : t('stVoteGateClosed')) + '</div>' +
+          '        <div class="tepa-bo-stage-desc" data-vote-gate-desc>' + esc(voteTimerInfo.effectivelyOpen ? t('stVoteGateOpen') : t('stVoteGateClosed')) + '</div>' +
           '      </div>' +
           '      <label class="tepa-bo-switch" aria-label="' + esc(t('stVoteGateAria')) + '">' +
           '        <input type="checkbox" class="tepa-bo-switch-input" data-action="toggle-setting" data-key="voting_open" ' + (s.voting_open ? 'checked' : '') + '>' +
           '        <span class="tepa-bo-switch-track"><span class="tepa-bo-switch-thumb"></span></span>' +
           '      </label>' +
+          '    </div>' +
+          '    <div class="tepa-bo-timer-box">' +
+          '      <div class="tepa-bo-timer-head">' +
+          '        <div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
+          '          <span class="tepa-bo-card-icon">' + icon('clock', 14) + '</span>' +
+          '          <div>' +
+          '            <div class="tepa-bo-stage-title">' + esc(t('vtTitle')) + '</div>' +
+          '            <div class="tepa-bo-stage-desc">' + esc(t('vtDesc')) + '</div>' +
+          '          </div>' +
+          '        </div>' +
+          '        <span id="tepa-bo-timer-pill" class="tepa-bo-timer-pill ' + voteTimerPillCls + '">' + esc(voteTimerPillText) + '</span>' +
+          '      </div>' +
+          '      <div class="tepa-bo-timer-presets">' +
+          '        <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-preset" data-seconds="60">' + esc(t('vtPreset1m')) + '</button>' +
+          '        <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-preset" data-seconds="120">' + esc(t('vtPreset2m')) + '</button>' +
+          '        <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-preset" data-seconds="180">' + esc(t('vtPreset3m')) + '</button>' +
+          '        <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-preset" data-seconds="300">' + esc(t('vtPreset5m')) + '</button>' +
+          '        <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-preset" data-seconds="600">' + esc(t('vtPreset10m')) + '</button>' +
+          '      </div>' +
+          '      <form id="tepa-vote-timer-form" class="tepa-bo-timer-form">' +
+          '        <div>' +
+          '          <label class="tepa-bo-label" for="tepa-timer-mins">' + esc(t('vtMinutes')) + '</label>' +
+          '          <input id="tepa-timer-mins" class="tepa-bo-input" type="number" min="0" max="180" value="' + esc(state.timerMinsDraft) + '">' +
+          '        </div>' +
+          '        <div>' +
+          '          <label class="tepa-bo-label" for="tepa-timer-secs">' + esc(t('vtSeconds')) + '</label>' +
+          '          <input id="tepa-timer-secs" class="tepa-bo-input" type="number" min="0" max="59" value="' + esc(state.timerSecsDraft) + '">' +
+          '        </div>' +
+          '        <button type="submit" class="tepa-bo-btn tepa-bo-btn-dark" style="height:40px;padding:0 14px;">' + icon('clock', 14) + '<span>' + esc(t('vtStart')) + '</span></button>' +
+          '      </form>' +
+          (voteTimerInfo.hasTimer
+            ? '    <div class="tepa-bo-timer-actions">' +
+              '      <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-extend" data-seconds="60">' + esc(t('vtExtend1m')) + '</button>' +
+              '      <button type="button" class="tepa-bo-btn tepa-bo-btn-sm tepa-bo-btn-danger" data-action="vote-timer-stop">' + esc(t('vtStopNow')) + '</button>' +
+              '      <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-action="vote-timer-clear">' + esc(t('vtClear')) + '</button>' +
+              '    </div>'
+            : '') +
           '    </div>' +
           '    <form id="tepa-rules-form" style="margin-top:14px;padding-top:14px;border-top:1px solid #E2E8F0;">' +
           '      <div class="tepa-bo-field">' +
@@ -4295,6 +4970,20 @@
           '      </div>' +
           '      <button type="button" class="tepa-bo-btn tepa-bo-btn-sm" data-tab="projects"><span>' + esc(k.isSimpleActivePoll ? t('stManagePolls') : t('stManageProjects')) + '</span>' + icon('arrowRight', 13) + '</button>' +
           '    </div>' +
+          (k.isTie && k.tiedLeaders.length > 1
+            ? '<div class="tepa-bo-tie-alert">' +
+              '  <div class="tepa-bo-tie-alert-head">' +
+              '    <div>' +
+              '      <div class="tepa-bo-stage-title">' + esc(t('tbAlertTitle', { count: k.tiedCount, votes: k.leader ? (k.leader.votes || 0) : 0 })) + '</div>' +
+              '      <div class="tepa-bo-stage-desc">' + esc(k.tiedLeaders.map(function (p) { return p.project_title; }).join(' · ')) + '</div>' +
+              (voteTimerInfo.effectivelyOpen
+                ? '<div class="tepa-bo-tie-alert-note">' + esc(t('tbAlertStillOpen')) + '</div>'
+                : '') +
+              '    </div>' +
+              '    <button type="button" class="tepa-bo-btn tepa-bo-btn-sm tepa-bo-btn-primary" data-action="open-tiebreaker-modal">' + icon('zap', 13) + '<span>' + esc(t('tbBtnStart')) + '</span></button>' +
+              '  </div>' +
+              '</div>'
+            : '') +
           '    <div class="tepa-bo-leader-list">' +
           (top5.length
             ? top5.map(function (p, idx) {
@@ -4348,6 +5037,7 @@
           '    </div>' +
           '  </div>' +
           '</div>' +
+          renderPageAvailabilityCard() +
           renderVoteGuardCard()
         );
       }
@@ -4361,6 +5051,7 @@
         var curHideRes = Boolean(s.live_hide_results);
         var curStage = s.reveal_winner ? 'winner_reveal' : (s.stage_mode || 'live_voting');
         var curQuizReveal = Boolean(s.reveal_quiz_winners);
+        var paLs = state.pageAvailability || {};
         var prizeTitleLs = (k.activeQuiz && k.activeQuiz.voucher_title) || 'Café Bonjour Breakfast Voucher';
         var evTitleVal = (state.pollCopyDraft && state.pollCopyDraft.event_title !== undefined)
           ? state.pollCopyDraft.event_title
@@ -4369,238 +5060,226 @@
           ? state.pollCopyDraft.voting_headline
           : ((k.activePoll && k.activePoll.voting_headline) || s.voting_headline || 'Which finalist project deserves the Best of the Best?');
 
-        var stageNameMap = {
-          quiz_qr: t('lsScene1'),
-          vote_qr: t('lsSceneVoteQr'),
-          live_voting: t('lsScene2'),
-          winner_reveal: k.isSimpleActivePoll ? t('lsScene3Simple') : t('lsScene3Projects')
-        };
-        var monitorHeadline = curStage === 'quiz_qr'
-          ? t('lsScanToJoin', { title: (k.activeQuiz && k.activeQuiz.title && k.activeQuiz.title !== 'Quiz') ? k.activeQuiz.title : 'Welcome Quiz' })
-          : (curStage === 'vote_qr'
-            ? (k.isSimpleActivePoll ? ((k.activePoll && k.activePoll.title) || 'Live Voting') : 'Best of the Best')
-            : (curStage === 'winner_reveal'
-              ? (k.isSimpleActivePoll ? (vHeadVal || (k.activePoll && k.activePoll.title) || t('lsPollResults')) : (evTitleVal + ' · Best of the Best'))
-              : vHeadVal));
+        var scenePads = [
+          {
+            val: 'quiz_qr',
+            step: '01',
+            ic: 'qr',
+            availKey: 'live_quiz_qr',
+            title: t('lsPad1Title'),
+            meta: t('lsPad1Meta', { count: k.subs.length, state: curQuizReveal ? t('lsAnnounced') : t('lsHidden') })
+          },
+          {
+            val: 'vote_qr',
+            step: '02',
+            ic: 'qr',
+            availKey: 'live_vote_qr',
+            title: t('lsPad2Title'),
+            meta: t('lsPad2Meta', { votes: k.totalVotes })
+          },
+          {
+            val: 'live_voting',
+            step: '03',
+            ic: 'barChart',
+            availKey: 'live_voting',
+            title: t('lsPad3Title'),
+            meta: t('lsPad3Meta', { count: k.activeProjects.length, votes: k.totalVotes })
+          },
+          {
+            val: 'winner_reveal',
+            step: '04',
+            ic: 'trophy',
+            availKey: 'live_winner',
+            title: t('lsPad4Title'),
+            meta: k.isTie
+              ? t('lsPad4TieMeta', { count: k.tiedCount })
+              : t('lsPad4Meta', { leader: k.leader ? k.leader.project_title : t('kpiNoVotesYet') })
+          }
+        ];
 
-        var monitorBodyHtml = '';
-        if (curStage === 'quiz_qr') {
-          monitorBodyHtml =
-            '<div style="display:flex;align-items:center;gap:14px;">' +
-            '  <div style="width:56px;height:56px;border-radius:12px;background:' + (curTheme === 'dark' ? 'rgba(255,255,255,0.08)' : '#F1F5F9') + ';display:flex;align-items:center;justify-content:center;flex-shrink:0;">' + icon('qr', 26) + '</div>' +
-            '  <div style="min-width:0;flex:1;">' +
-            '    <div style="font-size:12px;font-weight:700;color:#F77B39;">' + esc(t('lsMonQuizStats', { subs: k.subs.length, awarded: k.voucherWinners.length, max: k.maxVouchers })) + '</div>' +
-            '    <div style="font-size:12.5px;margin-top:3px;opacity:0.85;">' +
-            esc(curQuizReveal
-              ? t('lsMonQuizShowing', { count: k.voucherWinners.length, prize: prizeTitleLs })
-              : t('lsMonQuizHidden')) +
-            '    </div>' +
+        var activePadCfg = scenePads.find(function (sp) { return sp.val === curStage; });
+        var activeScenePaused = (paLs.live === false) || (activePadCfg && paLs[activePadCfg.availKey] === false);
+
+        function renderScenePad(pad) {
+          var isOnAir = curStage === pad.val;
+          var isPaused = (paLs.live === false) || (paLs[pad.availKey] === false);
+          return (
+            '<button type="button" class="tepa-bo-scene-pad ' + (isOnAir ? 'is-active ' : '') + (isPaused ? 'is-paused' : '') + '" data-action="set-stage" data-val="' + pad.val + '">' +
+            '  <div class="tepa-bo-scene-pad-top">' +
+            '    <span class="tepa-bo-scene-step">' + icon(pad.ic, 13) + '<span>' + pad.step + '</span></span>' +
+            '    <span class="tepa-bo-scene-pad-badges">' +
+            (isPaused ? '<span class="tepa-bo-badge is-red">' + esc(t('pgAvailBadgeOff')) + '</span>' : '') +
+            (isOnAir ? '<span class="tepa-bo-badge is-green">' + esc(t('lsOnAir')) + '</span>' : '') +
+            '    </span>' +
             '  </div>' +
-            '</div>';
-        } else if (curStage === 'vote_qr') {
-          monitorBodyHtml =
-            '<div style="display:flex;align-items:center;gap:14px;">' +
-            '  <div style="width:56px;height:56px;border-radius:12px;background:' + (curTheme === 'dark' ? 'rgba(255,255,255,0.08)' : '#F1F5F9') + ';display:flex;align-items:center;justify-content:center;flex-shrink:0;">' + icon('qr', 26) + '</div>' +
-            '  <div style="min-width:0;flex:1;">' +
-            '    <div style="font-size:12px;font-weight:700;color:#F77B39;">' + esc(t('lsMonVoteQrTitle', { votes: k.totalVotes })) + '</div>' +
-            '    <div style="font-size:12.5px;margin-top:3px;opacity:0.85;">' + esc(t('lsMonVoteQrSub')) + '</div>' +
-            '  </div>' +
-            '</div>';
-        } else if (curStage === 'winner_reveal') {
-          monitorBodyHtml =
-            '<div style="padding:10px 14px;border-radius:12px;background:rgba(247,123,57,0.12);border:1px solid rgba(247,123,57,0.3);">' +
-            '  <div style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;color:#F77B39;">' + esc(k.isSimpleActivePoll ? t('lsMonLeadSimple') : t('lsMonLeadProjects')) + '</div>' +
-            '  <div style="font-size:15px;font-weight:800;margin-top:2px;">' + esc(k.leader ? k.leader.project_title : t('lsMonWaiting')) + '</div>' +
-            (k.leader ? '<div style="font-size:12px;opacity:0.8;margin-top:2px;">' + esc(t('kpiLeaderVotes', { votes: k.leader.votes, pct: k.leaderPct }) + (k.leader.category_name ? (' · ' + k.leader.category_name) : '')) + '</div>' : '') +
-            '</div>';
-        } else {
-          var topPreview = k.sortedProjects.slice(0, 3);
-          monitorBodyHtml =
-            '<div style="display:flex;flex-direction:column;gap:6px;">' +
-            topPreview.map(function (p, i) {
-              var pv = Number(p.votes || 0);
-              var ppct = (!curHideRes && k.totalVotes > 0) ? Math.round((pv / k.totalVotes) * 100) : 0;
-              return (
-                '<div style="display:flex;align-items:center;gap:8px;font-size:11.5px;">' +
-                '  <strong style="width:18px;">' + (i + 1) + '.</strong>' +
-                '  <span style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(p.project_title) + '</span>' +
-                '  <div style="width:90px;height:6px;border-radius:99px;background:rgba(148,163,184,0.22);overflow:hidden;"><div style="width:' + (curHideRes ? 15 : Math.max(8, ppct)) + '%;height:100%;background:#F77B39;border-radius:99px;"></div></div>' +
-                '  <strong style="width:46px;text-align:right;">' + (curHideRes ? '••' : (pv + ' (' + ppct + '%)')) + '</strong>' +
-                '</div>'
-              );
-            }).join('') +
-            '</div>';
+            '  <div class="tepa-bo-scene-pad-title">' + esc(pad.title) + '</div>' +
+            '  <div class="tepa-bo-scene-pad-meta" title="' + esc(pad.meta) + '">' + esc(pad.meta) + '</div>' +
+            '</button>'
+          );
         }
 
+        function renderMixerRow(cfgRow) {
+          return (
+            '<div class="tepa-bo-mixer-row' + (cfgRow.alert ? ' is-alert' : '') + (cfgRow.dimmed ? ' is-dimmed' : '') + '">' +
+            '  <div class="tepa-bo-mixer-lbl">' +
+            icon(cfgRow.ic, 14) +
+            '    <span>' + esc(cfgRow.label) + (cfgRow.hint ? '<span class="tepa-bo-mixer-hint">(' + esc(cfgRow.hint) + ')</span>' : '') + '</span>' +
+            '  </div>' +
+            '  <div class="tepa-bo-seg">' +
+            cfgRow.opts.map(function (op) {
+              return '<button type="button" class="tepa-bo-seg-btn ' + (op.active ? 'is-active' : '') + '" data-action="set-live-pref" data-key="' + cfgRow.key + '" data-val="' + op.val + '">' + (op.ic ? icon(op.ic, 12) : '') + '<span>' + esc(op.label) + '</span></button>';
+            }).join('') +
+            '  </div>' +
+            '</div>'
+          );
+        }
+
+        var displayMixerRows = [
+          {
+            ic: curHideRes ? 'eyeOff' : 'eye',
+            label: t('lsCtrl6'),
+            key: 'live_hide_results',
+            alert: curHideRes,
+            opts: [
+              { val: 'false', label: t('lsCtrlShowPct'), active: !curHideRes },
+              { val: 'true', label: t('lsCtrlHideRes'), active: curHideRes }
+            ]
+          },
+          {
+            ic: 'qr',
+            label: t('lsCtrl5'),
+            key: 'live_show_qr',
+            opts: [
+              { val: 'true', label: t('lsCtrlShowQr'), active: curShowQr },
+              { val: 'false', label: t('lsCtrlHideQrShort'), active: !curShowQr }
+            ]
+          },
+          {
+            ic: curTheme === 'dark' ? 'moon' : 'sun',
+            label: t('lsCtrl1'),
+            key: 'live_theme',
+            opts: [
+              { val: 'light', ic: 'sun', label: t('themeLight'), active: curTheme === 'light' },
+              { val: 'dark', ic: 'moon', label: t('themeDark'), active: curTheme === 'dark' }
+            ]
+          }
+        ];
+
+        var chartMixerRows = [
+          {
+            ic: 'barChart',
+            label: t('lsCtrl2'),
+            key: 'live_chart_type',
+            opts: [
+              { val: 'horizontal', ic: 'list', label: t('lsChartRanked'), active: curChart === 'horizontal' },
+              { val: 'vertical', ic: 'barChart', label: t('lsCtrlColumnsBtn'), active: curChart === 'vertical' }
+            ]
+          },
+          {
+            ic: 'arrowDown',
+            label: t('lsCtrl4'),
+            key: 'live_sort_mode',
+            opts: [
+              { val: 'votes', label: t('lsCtrlByVotes'), active: curSort === 'votes' },
+              { val: 'slot', label: t('lsCtrlOriginal'), active: curSort === 'slot' }
+            ]
+          },
+          {
+            ic: 'trophy',
+            label: t('lsCtrl3'),
+            hint: curChart !== 'vertical' ? t('lsCtrlColumnsOnlyHint') : '',
+            key: 'live_vertical_scope',
+            dimmed: curChart !== 'vertical',
+            opts: [
+              { val: 'top5', label: t('lsCtrlTop5Btn'), active: curScope === 'top5' },
+              { val: 'all15', label: t(k.isSimpleActivePoll ? 'lsCtrlAllOpts' : 'lsCtrlAllProjs', { count: k.activeProjects.length }), active: curScope === 'all15' }
+            ]
+          }
+        ];
+
         return (
-          '<div class="tepa-bo-live-director-grid">' +
-          '  <div class="tepa-bo-card">' +
-          '    <div class="tepa-bo-card-head">' +
-          '      <div>' +
-          '        <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('monitor', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsSwitcherTitle')) + '</h2></div>' +
-          '        <p class="tepa-bo-card-desc">' + esc(t('lsSwitcherDesc')) + '</p>' +
-          '      </div>' +
+          '<div class="tepa-bo-card tepa-bo-deck-card">' +
+          '  <div class="tepa-bo-card-head">' +
+          '    <div>' +
+          '      <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('monitor', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsSwitcherTitle')) + '</h2></div>' +
+          '      <p class="tepa-bo-card-desc">' + esc(t('lsSwitcherDesc')) + '</p>' +
+          '    </div>' +
+          '    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '      <span class="tepa-bo-badge is-green">' + esc(t('lsSyncActive')) + '</span>' +
           '      <a href="' + esc(liveScreenUrl) + '" target="_blank" class="tepa-bo-btn tepa-bo-btn-sm tepa-bo-btn-primary">' + icon('external', 13) + '<span>' + esc(t('lsOpenScreen')) + '</span></a>' +
           '    </div>' +
-          '    <div class="tepa-bo-stage-list">' +
-          '      <button type="button" class="tepa-bo-stage-card ' + (curStage === 'quiz_qr' ? 'is-active' : '') + '" data-action="set-stage" data-val="quiz_qr">' +
-          '        <span class="tepa-bo-stage-num">' + icon('qr', 15) + '</span>' +
-          '        <span class="tepa-bo-stage-meta">' +
-          '          <span class="tepa-bo-stage-title">' + esc(t('lsScene1')) + '</span>' +
-          '          <span class="tepa-bo-stage-desc">' + esc(t('lsScene1Desc', { count: k.subs.length, state: curQuizReveal ? t('lsAnnounced') : t('lsHidden') })) + '</span>' +
-          '        </span>' +
-          (curStage === 'quiz_qr' ? '<span class="tepa-bo-badge is-green">' + esc(t('lsOnAir')) + '</span>' : '') +
-          '      </button>' +
-          '      <button type="button" class="tepa-bo-stage-card ' + (curStage === 'vote_qr' ? 'is-active' : '') + '" data-action="set-stage" data-val="vote_qr">' +
-          '        <span class="tepa-bo-stage-num">' + icon('qr', 15) + '</span>' +
-          '        <span class="tepa-bo-stage-meta">' +
-          '          <span class="tepa-bo-stage-title">' + esc(t('lsSceneVoteQr')) + '</span>' +
-          '          <span class="tepa-bo-stage-desc">' + esc(t('lsSceneVoteQrDesc', { votes: k.totalVotes })) + '</span>' +
-          '        </span>' +
-          (curStage === 'vote_qr' ? '<span class="tepa-bo-badge is-green">' + esc(t('lsOnAir')) + '</span>' : '') +
-          '      </button>' +
-          '      <button type="button" class="tepa-bo-stage-card ' + (curStage === 'live_voting' ? 'is-active' : '') + '" data-action="set-stage" data-val="live_voting">' +
-          '        <span class="tepa-bo-stage-num">' + icon('barChart', 15) + '</span>' +
-          '        <span class="tepa-bo-stage-meta">' +
-          '          <span class="tepa-bo-stage-title">' + esc(t('lsScene2')) + '</span>' +
-          '          <span class="tepa-bo-stage-desc">' + esc(t(k.isSimpleActivePoll ? 'lsScene2DescOpts' : 'lsScene2DescProjs', { count: k.activeProjects.length, votes: k.totalVotes })) + '</span>' +
-          '        </span>' +
-          (curStage === 'live_voting' ? '<span class="tepa-bo-badge is-green">' + esc(t('lsOnAir')) + '</span>' : '') +
-          '      </button>' +
-          '      <button type="button" class="tepa-bo-stage-card ' + (curStage === 'winner_reveal' ? 'is-active' : '') + '" data-action="set-stage" data-val="winner_reveal">' +
-          '        <span class="tepa-bo-stage-num">' + icon('trophy', 15) + '</span>' +
-          '        <span class="tepa-bo-stage-meta">' +
-          '          <span class="tepa-bo-stage-title">' + esc(k.isSimpleActivePoll ? t('lsScene3Simple') : t('lsScene3Projects')) + '</span>' +
-          '          <span class="tepa-bo-stage-desc">' + esc(t('lsScene3Desc', { leader: k.leader ? k.leader.project_title : t('kpiNoVotesYet') })) + '</span>' +
-          '        </span>' +
-          (curStage === 'winner_reveal' ? '<span class="tepa-bo-badge is-green">' + esc(t('lsOnAir')) + '</span>' : '') +
-          '      </button>' +
-          '    </div>' +
           '  </div>' +
+          '  <div class="tepa-bo-scene-deck">' + scenePads.map(renderScenePad).join('') + '</div>' +
+          (activeScenePaused ? '<div class="tepa-bo-deck-paused">' + icon('lock', 14) + '<span>' + esc(t('lsMonPausedWarn')) + '</span></div>' : '') +
+          '</div>' +
+          '<div class="tepa-bo-director-main">' +
           '  <div class="tepa-bo-card">' +
           '    <div class="tepa-bo-card-head">' +
           '      <div>' +
-          '        <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('radio', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsMonitorTitle')) + '</h2></div>' +
-          '        <p class="tepa-bo-card-desc">' + esc(t('lsMonitorDesc')) + '</p>' +
+          '        <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('gift', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsRevealGroupTitle')) + '</h2></div>' +
+          '        <p class="tepa-bo-card-desc">' + esc(t('lsAnnDesc')) + '</p>' +
           '      </div>' +
-          '      <span class="tepa-bo-badge is-green">' + esc(t('lsSyncActive')) + '</span>' +
           '    </div>' +
-          '    <div class="tepa-bo-monitor-frame is-' + curTheme + '">' +
-          '      <div class="tepa-bo-monitor-top">' +
-          '        <span class="tepa-bo-monitor-onair"><span class="tepa-bo-status-dot"></span> ' + esc(t('lsOnAirPrefix', { scene: stageNameMap[curStage] || t('secStageTitle') })) + '</span>' +
-          '        <span class="tepa-bo-monitor-chip">' + esc(curTheme === 'dark' ? t('lsDarkMode') : t('lsLightMode')) + '</span>' +
+          '    <div class="tepa-bo-action-row ' + (curQuizReveal ? 'is-live' : 'is-hidden') + '">' +
+          '      <div style="min-width:0;flex:1;">' +
+          '        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;">' +
+          '          <strong style="font-size:13.5px;color:#0F172A;">' + esc(t('lsQuizRevTitle')) + '</strong>' +
+          '          <span class="tepa-bo-badge ' + (curQuizReveal ? 'is-green' : 'is-gold') + '">' + esc(curQuizReveal ? t('lsQuizRevLive') : t('lsQuizRevHidden')) + '</span>' +
+          '        </div>' +
+          '        <div style="font-size:12px;color:#475569;">' + esc(t('lsQuizRevReady', { awarded: k.voucherWinners.length, max: k.maxVouchers, prize: prizeTitleLs })) + '</div>' +
           '      </div>' +
-          '      <div class="tepa-bo-monitor-body">' +
-          '        <div class="tepa-bo-monitor-headline">' + esc(monitorHeadline) + '</div>' +
-          monitorBodyHtml +
+          '      <button type="button" class="tepa-bo-btn tepa-bo-btn-sm ' + (curQuizReveal ? 'tepa-bo-btn-dark' : 'tepa-bo-btn-primary') + '" data-action="announce-quiz-winners" data-val="' + (!curQuizReveal) + '">' +
+          icon('radio', 13) + '<span>' + esc(curQuizReveal ? t('lsQuizRevHideBtn') : t('lsQuizRevShowBtn')) + '</span></button>' +
+          '    </div>' +
+          '    <div class="tepa-bo-action-row ' + (curStage === 'winner_reveal' ? 'is-live' : '') + '">' +
+          '      <div style="min-width:0;flex:1;">' +
+          '        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;">' +
+          '          <strong style="font-size:13.5px;color:#0F172A;">' + esc(k.isSimpleActivePoll ? t('lsPollRevSimple') : t('lsPollRevProjects')) + '</strong>' +
+          '          <span class="tepa-bo-badge ' + (curStage === 'winner_reveal' ? 'is-green' : 'is-blue') + '">' + esc(curStage === 'winner_reveal' ? t('lsOnAir') : t('lsStandby')) + '</span>' +
+          '        </div>' +
+          '        <div style="font-size:12px;color:#475569;">' + esc(t('lsCurrentLeader')) + ' <strong>' + esc(k.isTie ? t('kpiTieLeader', { count: k.tiedCount }) : (k.leader ? k.leader.project_title : t('kpiNoVotesYet'))) + '</strong>' + (k.leader ? esc(t('lsCurrentVotesLine', { votes: k.leader.votes, pct: k.leaderPct })) : '') + '</div>' +
           '      </div>' +
-          '      <div class="tepa-bo-monitor-chips">' +
-          '        <span class="tepa-bo-monitor-chip">' + icon('barChart', 11) + '<span>' + esc(t('lsChipChart', { val: curChart === 'vertical' ? t('lsChartColumns', { scope: curScope === 'top5' ? t('lsScopeTop5') : t('lsScopeAll', { count: k.activeProjects.length }) }) : t('lsChartRanked') })) + '</span></span>' +
-          '        <span class="tepa-bo-monitor-chip">' + icon('qr', 11) + '<span>' + esc(t('lsChipQr', { val: curShowQr ? t('lsVisible') : t('lsHiddenVal') })) + '</span></span>' +
-          '        <span class="tepa-bo-monitor-chip">' + icon(curHideRes ? 'eyeOff' : 'eye', 11) + '<span>' + esc(t('lsChipNumbers', { val: curHideRes ? t('lsSuspense') : t('lsVisible') })) + '</span></span>' +
-          '        <span class="tepa-bo-monitor-chip">' + icon('gift', 11) + '<span>' + esc(t('lsChipQuizWin', { val: curQuizReveal ? t('lsLive') : t('lsSecret') })) + '</span></span>' +
-          '      </div>' +
+          '      <button type="button" class="tepa-bo-btn tepa-bo-btn-sm ' + (curStage === 'winner_reveal' ? 'tepa-bo-btn-dark' : 'tepa-bo-btn-primary') + '" data-action="set-stage" data-val="' + (curStage === 'winner_reveal' ? 'live_voting' : 'winner_reveal') + '">' +
+          icon('trophy', 13) + '<span>' + esc(curStage === 'winner_reveal' ? t('lsBackToChart') : (k.isSimpleActivePoll ? t('lsRevealSimple') : t('lsRevealBest'))) + '</span></button>' +
           '    </div>' +
           '  </div>' +
-          '</div>' +
-          '<div class="tepa-bo-grid-2">' +
-          '  <div class="tepa-bo-card">' +
+          '  <div class="tepa-bo-card tepa-bo-mixer-card">' +
           '    <div class="tepa-bo-card-head">' +
           '      <div>' +
           '        <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('sliders', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsCtrlTitle')) + '</h2></div>' +
           '        <p class="tepa-bo-card-desc">' + esc(t('lsCtrlDesc')) + '</p>' +
           '      </div>' +
           '    </div>' +
-          '    <div class="tepa-bo-ctrl-matrix">' +
-          '      <div class="tepa-bo-ctrl-box">' +
-          '        <div class="tepa-bo-ctrl-box-lbl">' + icon('sun', 13) + '<span>' + esc(t('lsCtrl1')) + '</span></div>' +
-          '        <div class="tepa-bo-seg">' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curTheme === 'light' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_theme" data-val="light">' + icon('sun', 12) + '<span>' + esc(t('themeLight')) + '</span></button>' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curTheme === 'dark' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_theme" data-val="dark">' + icon('moon', 12) + '<span>' + esc(t('themeDark')) + '</span></button>' +
-          '        </div>' +
-          '      </div>' +
-          '      <div class="tepa-bo-ctrl-box">' +
-          '        <div class="tepa-bo-ctrl-box-lbl">' + icon('barChart', 13) + '<span>' + esc(t('lsCtrl2')) + '</span></div>' +
-          '        <div class="tepa-bo-seg">' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curChart === 'horizontal' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_chart_type" data-val="horizontal">' + icon('list', 12) + '<span>' + esc(t('lsChartRanked')) + '</span></button>' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curChart === 'vertical' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_chart_type" data-val="vertical">' + icon('barChart', 12) + '<span>' + esc(t('lsCtrlColumnsBtn')) + '</span></button>' +
-          '        </div>' +
-          '      </div>' +
-          '      <div class="tepa-bo-ctrl-box">' +
-          '        <div class="tepa-bo-ctrl-box-lbl">' + icon('trophy', 13) + '<span>' + esc(t('lsCtrl3')) + '</span></div>' +
-          '        <div class="tepa-bo-seg">' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curScope === 'top5' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_vertical_scope" data-val="top5">' + esc(t('lsCtrlTop5Btn')) + '</button>' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curScope === 'all15' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_vertical_scope" data-val="all15">' + esc(t(k.isSimpleActivePoll ? 'lsCtrlAllOpts' : 'lsCtrlAllProjs', { count: k.activeProjects.length })) + '</button>' +
-          '        </div>' +
-          '      </div>' +
-          '      <div class="tepa-bo-ctrl-box">' +
-          '        <div class="tepa-bo-ctrl-box-lbl">' + icon('arrowDown', 13) + '<span>' + esc(t('lsCtrl4')) + '</span></div>' +
-          '        <div class="tepa-bo-seg">' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curSort === 'votes' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_sort_mode" data-val="votes">' + esc(t('lsCtrlByVotes')) + '</button>' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curSort === 'slot' ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_sort_mode" data-val="slot">' + esc(t('lsCtrlOriginal')) + '</button>' +
-          '        </div>' +
-          '      </div>' +
-          '      <div class="tepa-bo-ctrl-box">' +
-          '        <div class="tepa-bo-ctrl-box-lbl">' + icon('qr', 13) + '<span>' + esc(t('lsCtrl5')) + '</span></div>' +
-          '        <div class="tepa-bo-seg">' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curShowQr ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_show_qr" data-val="true">' + esc(t('lsCtrlShowQr')) + '</button>' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (!curShowQr ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_show_qr" data-val="false">' + esc(t('lsCtrlHideQr')) + '</button>' +
-          '        </div>' +
-          '      </div>' +
-          '      <div class="tepa-bo-ctrl-box">' +
-          '        <div class="tepa-bo-ctrl-box-lbl">' + icon(curHideRes ? 'eyeOff' : 'eye', 13) + '<span>' + esc(t('lsCtrl6')) + '</span></div>' +
-          '        <div class="tepa-bo-seg">' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (!curHideRes ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_hide_results" data-val="false">' + esc(t('lsCtrlShowPct')) + '</button>' +
-          '          <button type="button" class="tepa-bo-seg-btn ' + (curHideRes ? 'is-active' : '') + '" data-action="set-live-pref" data-key="live_hide_results" data-val="true">' + esc(t('lsCtrlHideRes')) + '</button>' +
-          '        </div>' +
-          '      </div>' +
+          '    <div class="tepa-bo-mixer-group">' +
+          '      <div class="tepa-bo-section-subhead">' + esc(t('lsGroupDisplay')) + '</div>' +
+          '      <div class="tepa-bo-mixer-list">' + displayMixerRows.map(renderMixerRow).join('') + '</div>' +
+          '    </div>' +
+          '    <div class="tepa-bo-mixer-group">' +
+          '      <div class="tepa-bo-section-subhead">' + esc(t('lsGroupChart')) + '</div>' +
+          '      <div class="tepa-bo-mixer-list">' + chartMixerRows.map(renderMixerRow).join('') + '</div>' +
           '    </div>' +
           '  </div>' +
-          '  <div class="tepa-bo-card">' +
-          '    <div class="tepa-bo-card-head">' +
-          '      <div>' +
-          '        <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('gift', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsAnnTitle')) + '</h2></div>' +
-          '        <p class="tepa-bo-card-desc">' + esc(t('lsAnnDesc')) + '</p>' +
-          '      </div>' +
+          '</div>' +
+          '<div class="tepa-bo-card">' +
+          '  <div class="tepa-bo-card-head">' +
+          '    <div>' +
+          '      <div class="tepa-bo-card-title-row"><span class="tepa-bo-card-icon">' + icon('edit', 15) + '</span><h2 class="tepa-bo-card-title">' + esc(t('lsHeadlinesTitle')) + '</h2></div>' +
+          '      <p class="tepa-bo-card-desc">' + esc(t('lsHeadlinesDesc')) + '</p>' +
           '    </div>' +
-          '    <div class="tepa-bo-reveal-banner ' + (curQuizReveal ? 'is-live' : 'is-hidden') + '" style="margin-bottom:12px;">' +
-          '      <div style="min-width:0;flex:1;">' +
-          '        <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;">' +
-          '          <strong style="font-size:14px;color:#0F172A;">' + esc(t('lsQuizRevTitle')) + '</strong>' +
-          '          <span class="tepa-bo-badge ' + (curQuizReveal ? 'is-green' : 'is-gold') + '">' + esc(curQuizReveal ? t('lsQuizRevLive') : t('lsQuizRevHidden')) + '</span>' +
-          '        </div>' +
-          '        <div style="font-size:12.5px;color:#475569;">' + esc(t('lsQuizRevReady', { awarded: k.voucherWinners.length, max: k.maxVouchers, prize: prizeTitleLs })) + '</div>' +
-          '      </div>' +
-          '      <button type="button" class="tepa-bo-btn ' + (curQuizReveal ? 'tepa-bo-btn-dark' : 'tepa-bo-btn-primary') + '" data-action="announce-quiz-winners" data-val="' + (!curQuizReveal) + '">' +
-          icon('radio', 14) + '<span>' + esc(curQuizReveal ? t('lsQuizRevHideBtn') : t('lsQuizRevShowBtn')) + '</span></button>' +
-          '    </div>' +
-          '    <div class="tepa-bo-reveal-banner ' + (curStage === 'winner_reveal' ? 'is-live' : '') + '" style="margin-bottom:16px;">' +
-          '      <div style="min-width:0;flex:1;">' +
-          '        <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;">' +
-          '          <strong style="font-size:14px;color:#0F172A;">' + esc(k.isSimpleActivePoll ? t('lsPollRevSimple') : t('lsPollRevProjects')) + '</strong>' +
-          '          <span class="tepa-bo-badge ' + (curStage === 'winner_reveal' ? 'is-green' : 'is-blue') + '">' + esc(curStage === 'winner_reveal' ? t('lsOnAir') : t('lsStandby')) + '</span>' +
-          '        </div>' +
-          '        <div style="font-size:12.5px;color:#475569;">' + esc(t('lsCurrentLeader')) + ' <strong>' + esc(k.leader ? k.leader.project_title : t('kpiNoVotesYet')) + '</strong>' + (k.leader ? esc(t('lsCurrentVotesLine', { votes: k.leader.votes, pct: k.leaderPct })) : '') + '</div>' +
-          '      </div>' +
-          '      <button type="button" class="tepa-bo-btn ' + (curStage === 'winner_reveal' ? 'tepa-bo-btn-dark' : 'tepa-bo-btn-primary') + '" data-action="set-stage" data-val="' + (curStage === 'winner_reveal' ? 'live_voting' : 'winner_reveal') + '">' +
-          icon('trophy', 14) + '<span>' + esc(curStage === 'winner_reveal' ? t('lsBackToChart') : (k.isSimpleActivePoll ? t('lsRevealSimple') : t('lsRevealBest'))) + '</span></button>' +
-          '    </div>' +
-          '    <form id="tepa-live-headlines-form" style="padding-top:12px;border-top:1px solid #E2E8F0;">' +
-          '      <div class="tepa-bo-field">' +
-          '        <label class="tepa-bo-label" for="tepa-ls-ev-title">' + esc(t('lsFormTitleLbl')) + '</label>' +
-          '        <input id="tepa-ls-ev-title" class="tepa-bo-input" type="text" maxlength="100" value="' + esc(evTitleVal) + '">' +
-          '      </div>' +
-          '      <div class="tepa-bo-rules-grid" style="grid-template-columns:1fr auto;">' +
-          '        <div>' +
-          '          <label class="tepa-bo-label" for="tepa-ls-v-head">' + esc(t('lsFormHeadLbl')) + '</label>' +
-          '          <input id="tepa-ls-v-head" class="tepa-bo-input" type="text" maxlength="160" value="' + esc(vHeadVal) + '">' +
-          '        </div>' +
-          '        <div>' +
-          '          <button type="submit" class="tepa-bo-btn tepa-bo-btn-dark" style="height:40px;padding:0 18px;">' + icon('check', 14) + '<span>' + esc(t('lsUpdateTitlesBtn')) + '</span></button>' +
-          '        </div>' +
-          '      </div>' +
-          '    </form>' +
           '  </div>' +
+          '  <form id="tepa-live-headlines-form" class="tepa-bo-headlines-row">' +
+          '    <div>' +
+          '      <label class="tepa-bo-label" for="tepa-ls-ev-title">' + esc(t('lsFormTitleLbl')) + '</label>' +
+          '      <input id="tepa-ls-ev-title" class="tepa-bo-input" type="text" maxlength="100" value="' + esc(evTitleVal) + '">' +
+          '    </div>' +
+          '    <div>' +
+          '      <label class="tepa-bo-label" for="tepa-ls-v-head">' + esc(t('lsFormHeadLbl')) + '</label>' +
+          '      <input id="tepa-ls-v-head" class="tepa-bo-input" type="text" maxlength="160" value="' + esc(vHeadVal) + '">' +
+          '    </div>' +
+          '    <div>' +
+          '      <button type="submit" class="tepa-bo-btn tepa-bo-btn-dark" style="height:40px;padding:0 18px;white-space:nowrap;">' + icon('check', 14) + '<span>' + esc(t('lsUpdateTitlesBtn')) + '</span></button>' +
+          '    </div>' +
+          '  </form>' +
           '</div>'
         );
       }
@@ -4858,12 +5537,15 @@
         }).join('') +
         '<button type="button" class="tepa-bo-quiz-pill is-new" data-action="create-poll" data-polltype="simple">' + icon('plus', 15) + '<span>' + esc(t('plCreateNew')) + '</span></button>';
 
+        var hasDirtyProjs = Object.keys(state.dirtyProjects).length > 0;
         var projRows = filteredProjects.map(function (orig, idx) {
           var p = getProjectDraft(orig);
           var isDirty = Boolean(state.dirtyProjects[orig.id]);
           var isAct = p.is_active !== false;
           var v = Number(orig.votes || 0);
-          var pct = (isAct && pollTotalVotes > 0) ? Math.round((v / pollTotalVotes) * 100) : 0;
+          var pct = isAct
+            ? ((!hasDirtyProjs && orig.vote_pct != null) ? Number(orig.vote_pct) : (pollTotalVotes > 0 ? Math.round((v / pollTotalVotes) * 100) : 0))
+            : 0;
           return (
             '<div class="tepa-bo-proj-row ' + (isSimple ? 'is-simple ' : '') + (isDirty ? 'is-dirty' : '') + ' ' + (!isAct ? 'is-inactive' : '') + '" data-proj-row="' + orig.id + '">' +
             '  <div class="tepa-bo-slot-group">' +
@@ -5035,11 +5717,15 @@
 
       if (state.tab === 'audit') {
         var actQuiz = k.activeQuiz;
+        var srvAudit = (state.data && state.data.audit) || null;
         var actQuizQs = actQuiz
           ? allQs.filter(function (q) { return (!q.quiz_id || q.quiz_id === actQuiz.id) && q.is_active !== false; })
           : [];
-        var minScoreOk = actQuiz && actQuizQs.length > 0 && Number(actQuiz.min_score || 1) <= actQuizQs.length;
+        var actQuizCount = srvAudit ? Number(srvAudit.active_quiz_questions_count || 0) : actQuizQs.length;
+        var minScoreOk = srvAudit ? Boolean(srvAudit.min_score_valid) : (actQuiz && actQuizQs.length > 0 && Number(actQuiz.min_score || 1) <= actQuizQs.length);
         var activeProjs = k.activeProjects;
+        var projectsReady = srvAudit ? Boolean(srvAudit.active_projects_ready) : (activeProjs.length >= 2);
+        var gatesOpen = srvAudit ? Boolean(srvAudit.gates_open) : Boolean(s.quiz_open && s.voting_open);
 
         var auditItems = [
           {
@@ -5059,17 +5745,17 @@
             actionLbl: t('aud2Action')
           },
           {
-            ok: Boolean(actQuiz && actQuizQs.length > 0 && minScoreOk),
+            ok: Boolean(actQuiz && actQuizCount > 0 && minScoreOk),
             title: t('aud3Title', { title: actQuiz ? actQuiz.title : t('aud3None') }),
             desc: actQuiz
-              ? t('aud3Desc', { count: actQuizQs.length, min: actQuiz.min_score || 1, qpp: actQuiz.questions_per_page || 2 })
+              ? t('aud3Desc', { count: actQuizCount, min: actQuiz.min_score || 1, qpp: actQuiz.questions_per_page || 2 })
               : t('aud3NoQuiz'),
-            badge: (actQuiz && actQuizQs.length > 0) ? t('aud3Ready') : t('aud3Check'),
+            badge: (actQuiz && actQuizCount > 0) ? t('aud3Ready') : t('aud3Check'),
             actionTab: 'questions',
             actionLbl: t('aud3Action')
           },
           {
-            ok: Boolean(activeProjs.length >= 2),
+            ok: projectsReady,
             title: t('aud4Title', { title: k.activePoll ? k.activePoll.title : t('aud4Default'), count: activeProjs.length }),
             desc: t(k.isSimpleActivePoll ? 'aud4DescOpts' : 'aud4DescProjs', { active: activeProjs.length, total: k.pollProjects.length, votes: k.totalVotes }),
             badge: t('aud4Badge', { count: activeProjs.length }),
@@ -5077,10 +5763,10 @@
             actionLbl: t('aud4Action')
           },
           {
-            ok: Boolean(s.quiz_open && s.voting_open),
+            ok: gatesOpen,
             title: t('aud5Title'),
             desc: t('aud5Desc', { quizState: s.quiz_open ? t('aud5Open') : t('aud5Closed'), voteState: s.voting_open ? t('aud5Open') : t('aud5Closed') }),
-            badge: (s.quiz_open && s.voting_open) ? t('aud5Open') : t('aud5Paused'),
+            badge: gatesOpen ? t('aud5Open') : t('aud5Paused'),
             actionTab: 'stage',
             actionLbl: t('aud5Action')
           },
@@ -5359,6 +6045,7 @@
       var existingPanel = root.querySelector('#tepa-bo-tab-panel');
       var existingShell = root.querySelector('#tepa-bo-shell');
       if (existingShell && existingPanel && !forceFullShell) {
+        existingShell.setAttribute('data-active-tab', state.tab);
         syncTabsInPlace(state.data);
         patchKpisInPlace(state.data, false);
         if (animateTab) {
@@ -5394,13 +6081,17 @@
           : (s.stage_mode === 'winner_reveal' ? t('badgeStageWinner') : t('badgeStageVoting')));
 
       root.innerHTML =
-        '<div class="tepa-bo tepa-bo-app' + (forceFullShell ? '' : ' tepa-anim-enter') + '" id="tepa-bo-shell">' +
+        '<div class="tepa-bo tepa-bo-app' + (forceFullShell ? '' : ' tepa-anim-enter') + (state.mobileNavOpen ? ' is-mobile-nav-open' : '') + '" id="tepa-bo-shell" data-active-tab="' + esc(state.tab) + '">' +
+        '  <div class="tepa-bo-drawer-backdrop" data-action="close-mobile-nav" aria-hidden="true"></div>' +
         '  <aside class="tepa-bo-sidebar" aria-label="TEPA Navigation">' +
         '    <div class="tepa-bo-rainbow-bar"></div>' +
         '    <div class="tepa-bo-side-brand">' +
-        '      <div class="tepa-bo-side-logos">' +
-        '        <span class="tepa-bo-side-te-pill"><img src="' + esc(assetUrl('totalenergies-logo.png')) + '" alt="TotalEnergies"></span>' +
-        '        <img class="tepa-bo-side-lu-logo" src="' + esc(assetUrl('light-up-logo.png')) + '" alt="LIGHT UP">' +
+        '      <div class="tepa-bo-side-brand-top">' +
+        '        <div class="tepa-bo-side-logos">' +
+        '          <span class="tepa-bo-side-te-pill"><img src="' + esc(assetUrl('totalenergies-logo.png')) + '" alt="TotalEnergies"></span>' +
+        '          <img class="tepa-bo-side-lu-logo" src="' + esc(assetUrl('light-up-logo.png')) + '" alt="LIGHT UP">' +
+        '        </div>' +
+        '        <button type="button" class="tepa-bo-side-close" data-action="close-mobile-nav" aria-label="Close menu">' + icon('x', 18) + '</button>' +
         '      </div>' +
         '      <div>' +
         '        <div class="tepa-bo-side-title">TEPA Award 2026</div>' +
@@ -5467,6 +6158,7 @@
         '  <div class="tepa-bo-main">' +
         '    <header class="tepa-bo-topbar">' +
         '      <div class="tepa-bo-topbar-left">' +
+        '        <button type="button" class="tepa-bo-mobile-menu-btn" data-action="toggle-mobile-nav" aria-label="Menu" aria-expanded="' + (state.mobileNavOpen ? 'true' : 'false') + '">' + icon('menu', 20) + '</button>' +
         '        <span class="tepa-bo-topbar-icon" id="tepa-bo-topbar-icon">' + icon(meta.iconName, 18) + '</span>' +
         '        <div style="min-width:0;">' +
         '          <div class="tepa-bo-topbar-title" id="tepa-bo-topbar-title">' + esc(meta.title) + '</div>' +
@@ -5502,7 +6194,7 @@
         '        <div class="tepa-bo-kpi-card" data-tab="projects" title="' + esc(t('kpiVotesTitle')) + '">' +
         '          <div class="tepa-bo-kpi-head">' +
         '            <span class="tepa-bo-kpi-icon is-orange">' + icon('barChart', 18) + '</span>' +
-        '            <span data-kpi-votes-badge class="tepa-bo-badge ' + (s.voting_open ? 'is-green' : 'is-red') + '">' + esc(s.voting_open ? t('kpiVotingOpen') : t('kpiVotingClosed')) + '</span>' +
+        '            <span data-kpi-votes-badge class="tepa-bo-badge ' + (getVotingTimerState(s, state.serverOffsetMs).effectivelyOpen ? 'is-green' : 'is-red') + '">' + esc(getVotingTimerState(s, state.serverOffsetMs).effectivelyOpen ? t('kpiVotingOpen') : t('kpiVotingClosed')) + '</span>' +
         '          </div>' +
         '          <div class="tepa-bo-kpi-label">' + esc(t('kpiVotesLabel')) + '</div>' +
         '          <div class="tepa-bo-kpi-value" data-kpi-votes>' + esc(k.totalVotes) + '</div>' +
@@ -5514,8 +6206,8 @@
         '            <span class="tepa-bo-badge is-blue">' + esc(k.isSimpleActivePoll ? t('kpiTopChoice') : t('kpiBestOfBest')) + '</span>' +
         '          </div>' +
         '          <div class="tepa-bo-kpi-label">' + esc(t('kpiLeaderLabel')) + '</div>' +
-        '          <div class="tepa-bo-kpi-value is-text" data-kpi-leader title="' + esc(k.leader ? k.leader.project_title : '') + '">' + esc(k.leader ? k.leader.project_title : t('kpiNoVotesYet')) + '</div>' +
-        '          <div class="tepa-bo-kpi-sub" data-kpi-leader-sub>' + esc(k.leader ? (t('kpiLeaderVotes', { votes: k.leader.votes || 0, pct: k.leaderPct }) + (k.leader.category_name ? (' · ' + k.leader.category_name) : '')) : t('kpiWaitingVote')) + '</div>' +
+        '          <div class="tepa-bo-kpi-value is-text" data-kpi-leader title="' + esc(k.isTie ? k.tiedLeaders.map(function (x) { return x.project_title; }).join(' · ') : (k.leader ? k.leader.project_title : '')) + '">' + esc(k.isTie ? t('kpiTieLeader', { count: k.tiedCount }) : (k.leader ? k.leader.project_title : t('kpiNoVotesYet'))) + '</div>' +
+        '          <div class="tepa-bo-kpi-sub" data-kpi-leader-sub>' + esc(k.isTie && k.leader ? (t('kpiLeaderVotes', { votes: k.leader.votes || 0, pct: k.leaderPct }) + ' · ' + k.tiedLeaders.map(function (x) { return x.project_title; }).join(' / ')) : (k.leader ? (t('kpiLeaderVotes', { votes: k.leader.votes || 0, pct: k.leaderPct }) + (k.leader.category_name ? (' · ' + k.leader.category_name) : '')) : t('kpiWaitingVote'))) + '</div>' +
         '        </div>' +
         '        <div class="tepa-bo-kpi-card" data-tab="questions" title="' + esc(t('kpiQuizTitle')) + '">' +
         '          <div class="tepa-bo-kpi-head">' +
@@ -5615,6 +6307,30 @@
         return;
       }
 
+      if (ev.target.id === 'tepa-vote-timer-form') {
+        ev.preventDefault();
+        var minsVal = Math.max(0, Math.min(180, Math.floor(Number((root.querySelector('#tepa-timer-mins') || {}).value || 0))));
+        var secsVal = Math.max(0, Math.min(59, Math.floor(Number((root.querySelector('#tepa-timer-secs') || {}).value || 0))));
+        state.timerMinsDraft = minsVal;
+        state.timerSecsDraft = secsVal;
+        var totalTimerSecs = minsVal * 60 + secsVal;
+        if (totalTimerSecs < 10) {
+          flash(t('toastTimerInvalid'), true);
+          return;
+        }
+        var vtRes = await Store.adminAction(state.pin || '2026', 'update_settings', {
+          voting_timer_action: 'start',
+          voting_timer_seconds: totalTimerSecs
+        });
+        if (vtRes && vtRes.ok) {
+          await loadAdmin(false);
+          flash(t('toastTimerStarted', { time: formatCountdownMs(totalTimerSecs * 1000) }));
+        } else {
+          flash((vtRes && vtRes.error) || t('toastTimerErr'), true);
+        }
+        return;
+      }
+
       if (ev.target.id === 'tepa-rules-form') {
         ev.preventDefault();
         var titleVal = ((root.querySelector('#tepa-rule-title') || {}).value || '').trim();
@@ -5702,6 +6418,20 @@
           flash(t('toastTitlesSaved'));
         } else {
           flash((lsRes && lsRes.error) || t('toastTitlesErr'), true);
+        }
+        return;
+      }
+
+      if (ev.target.id === 'tepa-page-avail-msg-form') {
+        ev.preventDefault();
+        var msgVal = ((root.querySelector('#tepa-page-avail-msg') || {}).value || '').trim();
+        var msgRes = await Store.updatePageAvailability({ message: msgVal });
+        if (msgRes && msgRes.ok) {
+          if (msgRes.pages) state.pageAvailability = Object.assign({}, state.pageAvailability, msgRes.pages);
+          else state.pageAvailability.message = msgVal;
+          flash(t('toastPageMsgSaved'));
+        } else {
+          flash((msgRes && msgRes.error) || t('toastPageErr'), true);
         }
         return;
       }
@@ -5854,6 +6584,7 @@
         var nextTab = tabBtn.getAttribute('data-tab');
         var changed = state.tab !== nextTab;
         state.tab = nextTab;
+        setMobileNavOpen(false);
         render(changed);
         return;
       }
@@ -5902,7 +6633,18 @@
         return;
       }
 
+      if (act === 'toggle-mobile-nav') {
+        setMobileNavOpen(!state.mobileNavOpen);
+        return;
+      }
+
+      if (act === 'close-mobile-nav') {
+        setMobileNavOpen(false);
+        return;
+      }
+
       if (act === 'toggle-wp-chrome') {
+        setMobileNavOpen(false);
         document.body.classList.toggle('tepa-wp-immersive');
         if (!document.body.classList.contains('tepa-wp-admin-page')) {
           if (!document.fullscreenElement) {
@@ -5915,6 +6657,7 @@
       }
 
       if (act === 'lock-admin') {
+        setMobileNavOpen(false);
         state.pin = '';
         state.manuallyLocked = true;
         state.data = null;
@@ -6146,6 +6889,111 @@
         return;
       }
 
+      if (act === 'toggle-page-avail' && btn.tagName === 'INPUT') {
+        var pageKey = btn.getAttribute('data-page');
+        var nextAvail = Boolean(btn.checked);
+        var paPayload = {};
+        paPayload[pageKey] = nextAvail;
+        var paRes = await Store.updatePageAvailability(paPayload);
+        if (!paRes || !paRes.ok) {
+          btn.checked = !nextAvail;
+          flash((paRes && paRes.error) || t('toastPageErr'), true);
+          return;
+        }
+        if (paRes.pages) {
+          state.pageAvailability = Object.assign({}, state.pageAvailability, paRes.pages);
+        } else {
+          state.pageAvailability[pageKey] = nextAvail;
+        }
+        var sbColMap = {
+          quiz: 'quiz_page_enabled',
+          vote: 'vote_page_enabled',
+          live: 'live_page_enabled',
+          live_quiz_qr: 'live_quiz_qr_enabled',
+          live_vote_qr: 'live_vote_qr_enabled',
+          live_voting: 'live_voting_enabled',
+          live_winner: 'live_winner_enabled'
+        };
+        var modeNowPa = Store.getMode();
+        if ((modeNowPa === 'supabase' || modeNowPa === 'demo') && sbColMap[pageKey]) {
+          var sbPaPayload = {};
+          sbPaPayload[sbColMap[pageKey]] = nextAvail;
+          try {
+            await Store.adminAction(pin, 'update_settings', sbPaPayload);
+          } catch (e) {}
+        }
+        render(false);
+        var labelMap = {
+          quiz: 'Quiz (/quiz)',
+          vote: 'Voting (/vote)',
+          live: 'Live (/live)',
+          live_quiz_qr: t('pgAvailLiveQuizQrShort'),
+          live_vote_qr: t('pgAvailLiveVoteQrShort'),
+          live_voting: t('pgAvailLiveVotingShort'),
+          live_winner: t('pgAvailLiveWinnerShort')
+        };
+        flash(t(nextAvail ? 'toastPageEnabled' : 'toastPageDisabled', { page: labelMap[pageKey] || pageKey }));
+        return;
+      }
+
+      if (act === 'vote-timer-preset') {
+        var presetSecs = Math.max(10, Number(btn.getAttribute('data-seconds') || 300));
+        state.timerMinsDraft = Math.floor(presetSecs / 60);
+        state.timerSecsDraft = presetSecs % 60;
+        var pTimerRes = await Store.adminAction(pin, 'update_settings', {
+          voting_timer_action: 'start',
+          voting_timer_seconds: presetSecs
+        });
+        if (pTimerRes && pTimerRes.ok) {
+          await loadAdmin(false);
+          flash(t('toastTimerStarted', { time: formatCountdownMs(presetSecs * 1000) }));
+        } else {
+          flash((pTimerRes && pTimerRes.error) || t('toastTimerErr'), true);
+        }
+        return;
+      }
+
+      if (act === 'vote-timer-extend') {
+        var addSecs = Math.max(10, Number(btn.getAttribute('data-seconds') || 60));
+        var extRes = await Store.adminAction(pin, 'update_settings', {
+          voting_timer_action: 'extend',
+          add_seconds: addSecs
+        });
+        if (extRes && extRes.ok) {
+          await loadAdmin(false);
+          flash(t('toastTimerExtended'));
+        } else {
+          flash((extRes && extRes.error) || t('toastTimerErr'), true);
+        }
+        return;
+      }
+
+      if (act === 'vote-timer-stop') {
+        var stopRes = await Store.adminAction(pin, 'update_settings', {
+          voting_timer_action: 'stop'
+        });
+        if (stopRes && stopRes.ok) {
+          await loadAdmin(false);
+          flash(t('toastTimerStopped'));
+        } else {
+          flash((stopRes && stopRes.error) || t('toastTimerErr'), true);
+        }
+        return;
+      }
+
+      if (act === 'vote-timer-clear') {
+        var clrRes = await Store.adminAction(pin, 'update_settings', {
+          voting_timer_action: 'clear'
+        });
+        if (clrRes && clrRes.ok) {
+          await loadAdmin(false);
+          flash(t('toastTimerCleared'));
+        } else {
+          flash((clrRes && clrRes.error) || t('toastTimerErr'), true);
+        }
+        return;
+      }
+
       if (act === 'toggle-setting' && btn.tagName === 'INPUT') {
         var tKey = btn.getAttribute('data-key');
         var tPayload = {};
@@ -6271,6 +7119,23 @@
         return;
       }
 
+      if (act === 'open-tiebreaker-modal' && state.data) {
+        var tbKpis = computeKpis(state.data);
+        if (!tbKpis.isTie || tbKpis.tiedLeaders.length < 2) {
+          flash(t('toastTiebreakerErr'), true);
+          return;
+        }
+        state.confirmModal = {
+          kind: 'tiebreaker',
+          tiedLeaders: tbKpis.tiedLeaders,
+          maxVotes: tbKpis.leader ? (tbKpis.leader.votes || 0) : 0,
+          stillOpen: getVotingTimerState(tbKpis.s, state.serverOffsetMs).effectivelyOpen,
+          action: 'start_tiebreaker_round'
+        };
+        syncAdminModal();
+        return;
+      }
+
       if (act === 'cancel-confirm-modal') {
         state.confirmModal = null;
         syncAdminModal();
@@ -6279,9 +7144,14 @@
 
       if (act === 'execute-confirm-modal' && state.confirmModal) {
         var modalSpec = state.confirmModal;
+        var modalPayload = modalSpec.payload ? Object.assign({}, modalSpec.payload) : {};
+        if (modalSpec.kind === 'tiebreaker') {
+          var tbTimerSel = root.querySelector('#tepa-tb-timer-select');
+          modalPayload.timer_seconds = tbTimerSel ? Number(tbTimerSel.value || 0) : 90;
+        }
         state.confirmModal = null;
         syncAdminModal();
-        var mRes = await Store.adminAction(pin, modalSpec.action, modalSpec.payload || {});
+        var mRes = await Store.adminAction(pin, modalSpec.action, modalPayload);
         if (mRes && mRes.ok) {
           if (modalSpec.action === 'archive_question' && modalSpec.payload) {
             delete state.dirtyQuestions[modalSpec.payload.id];
@@ -6294,11 +7164,18 @@
             delete state.pollDrafts[modalSpec.payload.id];
             state.selectedPollId = null;
             state.dirtyProjects = {};
+          } else if (modalSpec.action === 'start_tiebreaker_round') {
+            if (mRes.poll && mRes.poll.id) {
+              state.selectedPollId = mRes.poll.id;
+            }
+            state.dirtyProjects = {};
           }
           await loadAdmin(false);
-          flash(t('toastUpdated'));
+          flash(modalSpec.action === 'start_tiebreaker_round'
+            ? t('toastTiebreakerStarted', { count: mRes.tied_count || 2 })
+            : t('toastUpdated'));
         } else {
-          flash((mRes && mRes.error) || t('toastActionFailed'), true);
+          flash((mRes && mRes.error) || (modalSpec.action === 'start_tiebreaker_round' ? t('toastTiebreakerErr') : t('toastActionFailed')), true);
         }
         return;
       }
@@ -6746,6 +7623,10 @@
     });
 
     global.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && state.mobileNavOpen) {
+        setMobileNavOpen(false);
+        return;
+      }
       if ((ev.ctrlKey || ev.metaKey) && (ev.key === 's' || ev.key === 'S')) {
         var pCount = Object.keys(state.dirtyProjects).length;
         var qCount = Object.keys(state.dirtyQuestions).length;
@@ -6762,8 +7643,10 @@
     unsubscribe = Store.subscribeRealtime(function () {
       if (state.data) loadAdmin(true);
     });
+    var adminTimerInterval = setInterval(syncAdminTimerInPlace, 500);
     global.addEventListener('beforeunload', function () {
       if (unsubscribe) unsubscribe();
+      if (adminTimerInterval) clearInterval(adminTimerInterval);
     });
   }
 

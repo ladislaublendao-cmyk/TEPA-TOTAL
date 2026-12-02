@@ -7,12 +7,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'TEPA_THEME_VERSION', '1.12.4' );
+define( 'TEPA_THEME_VERSION', '1.17.5' );
 define( 'TEPA_DEFAULT_SUPABASE_URL', 'https://ujpzqulgainzxxombrgb.supabase.co' );
 define( 'TEPA_DEFAULT_SUPABASE_KEY', 'sb_publishable_cuReE7bA6g0vdzdJQCPWJQ_oPCuxzxM' );
 
 add_filter( 'show_admin_bar', '__return_false' );
 
+require_once get_template_directory() . '/inc/page-availability.php';
 require_once get_template_directory() . '/inc/admin-settings.php';
 
 /**
@@ -65,9 +66,11 @@ function tepa_get_runtime_config() {
 		'quizUrl'         => tepa_get_view_url( 'quiz' ),
 		'voteUrl'         => tepa_get_view_url( 'vote' ),
 		'liveUrl'         => tepa_get_view_url( 'live' ),
-		'adminUrl'        => admin_url( 'admin.php?page=tepa-award-2026' ),
-		'emailEndpoint'   => rest_url( 'tepa/v1/send-quiz-code' ),
-		'emailNonce'      => wp_create_nonce( 'wp_rest' ),
+		'adminUrl'                 => admin_url( 'admin.php?page=tepa-award-2026' ),
+		'emailEndpoint'            => rest_url( 'tepa/v1/send-quiz-code' ),
+		'emailNonce'               => wp_create_nonce( 'wp_rest' ),
+		'pageAvailability'         => $is_wp_admin ? tepa_get_page_availability() : null,
+		'pageAvailabilityEndpoint' => $is_wp_admin ? rest_url( 'tepa/v1/page-availability' ) : '',
 	);
 }
 
@@ -80,7 +83,11 @@ function tepa_asset_ver( $rel_path ) {
  * Enqueue frontend styles & scripts.
  */
 function tepa_enqueue_assets() {
-	$theme_uri = get_template_directory_uri();
+	$theme_uri   = get_template_directory_uri();
+	$runtime_cfg = tepa_get_runtime_config();
+	$load_demo   = ! empty( $runtime_cfg['forceDemo'] )
+		|| ! empty( $runtime_cfg['isWpAdmin'] )
+		|| ( isset( $_GET['demo'] ) && '1' === (string) $_GET['demo'] );
 
 	wp_enqueue_style(
 		'tepa-award-style',
@@ -97,15 +104,27 @@ function tepa_enqueue_assets() {
 		true
 	);
 
+	$data_deps = array( 'tepa-qrcode' );
+	if ( $load_demo ) {
+		wp_enqueue_script(
+			'tepa-demo',
+			$theme_uri . '/assets/js/tepa-demo.js',
+			array(),
+			tepa_asset_ver( 'assets/js/tepa-demo.js' ),
+			true
+		);
+		$data_deps[] = 'tepa-demo';
+	}
+
 	wp_enqueue_script(
 		'tepa-data',
 		$theme_uri . '/assets/js/tepa-data.js',
-		array( 'tepa-qrcode' ),
+		$data_deps,
 		tepa_asset_ver( 'assets/js/tepa-data.js' ),
 		true
 	);
 
-	wp_localize_script( 'tepa-data', 'TEPA_CONFIG', tepa_get_runtime_config() );
+	wp_localize_script( 'tepa-data', 'TEPA_CONFIG', $runtime_cfg );
 
 	$app_deps = array( 'tepa-data', 'tepa-qrcode' );
 	if ( is_admin() ) {
@@ -197,6 +216,23 @@ function tepa_register_rest_routes() {
 			'methods'             => 'POST',
 			'callback'            => 'tepa_rest_send_quiz_code',
 			'permission_callback' => '__return_true',
+		)
+	);
+
+	register_rest_route(
+		'tepa/v1',
+		'/page-availability',
+		array(
+			array(
+				'methods'             => 'GET',
+				'callback'            => 'tepa_rest_get_page_availability',
+				'permission_callback' => 'tepa_rest_can_manage_pages',
+			),
+			array(
+				'methods'             => 'POST',
+				'callback'            => 'tepa_rest_update_page_availability',
+				'permission_callback' => 'tepa_rest_can_manage_pages',
+			),
 		)
 	);
 }

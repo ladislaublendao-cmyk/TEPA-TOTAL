@@ -40,6 +40,82 @@ function tepa_register_settings() {
 			'default'           => 0,
 		)
 	);
+
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_quiz_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_vote_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_live_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_live_quiz_qr_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_live_vote_qr_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_live_voting_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_live_winner_enabled',
+		array(
+			'type'              => 'boolean',
+			'sanitize_callback' => 'absint',
+			'default'           => 1,
+		)
+	);
+
+	register_setting(
+		'tepa_award_settings',
+		'tepa_page_unavailable_message',
+		array(
+			'type'              => 'string',
+			'sanitize_callback' => 'sanitize_textarea_field',
+			'default'           => '',
+		)
+	);
 }
 add_action( 'admin_init', 'tepa_register_settings' );
 
